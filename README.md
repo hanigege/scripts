@@ -27,7 +27,7 @@ curl -fsSL https://raw.githubusercontent.com/hanigege/scripts/main/alpine_root_s
 
 文件：[`alpine_user_ssh_key_manage.sh`](./alpine_user_ssh_key_manage.sh)
 
-适用于 Alpine Linux 当前用户的 SSH 密钥登录管理。支持生成 ED25519 密钥、手动导入公钥、从 GitHub 导入公钥，并自动处理常见依赖和 SSH 配置。
+适用于 Alpine Linux 当前普通用户的 SSH 密钥登录管理。支持生成 ED25519 密钥、手动导入公钥、从 GitHub 导入公钥，只管理当前用户的 `~/.ssh/authorized_keys`，不会修改系统 SSH 配置。
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/hanigege/scripts/main/alpine_user_ssh_key_manage.sh -o /tmp/alpine_user_ssh_key_manage.sh && chmod +x /tmp/alpine_user_ssh_key_manage.sh && /tmp/alpine_user_ssh_key_manage.sh
@@ -149,7 +149,7 @@ curl -fsSL https://raw.githubusercontent.com/hanigege/scripts/main/alpine_root_s
 
 File: [`alpine_user_ssh_key_manage.sh`](./alpine_user_ssh_key_manage.sh)
 
-Interactive SSH key manager for the current Alpine Linux user. It can generate an ED25519 key pair, import public keys manually or from GitHub, install common dependencies, and refresh SSH server settings.
+Interactive SSH key manager for the current non-root Alpine Linux user. It can generate an ED25519 key pair and import public keys manually or from GitHub. It only manages the current user's `~/.ssh/authorized_keys` and does not modify system SSH server settings.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/hanigege/scripts/main/alpine_user_ssh_key_manage.sh -o /tmp/alpine_user_ssh_key_manage.sh && chmod +x /tmp/alpine_user_ssh_key_manage.sh && /tmp/alpine_user_ssh_key_manage.sh
