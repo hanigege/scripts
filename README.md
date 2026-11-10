@@ -17,7 +17,7 @@ Most scripts are interactive server operation helpers for SSH key login, Alpine/
 
 文件：[`alpine_root_ssh_key_manage.sh`](./alpine_root_ssh_key_manage.sh)
 
-适用于 Alpine Linux 的 root 账户 SSH 密钥登录管理。支持生成 ED25519 密钥、手动导入公钥、从 GitHub 导入公钥、编辑和查看 `authorized_keys`，并关闭密码登录。
+适用于 Alpine Linux 的 root 账户 SSH 密钥登录管理。支持生成 ED25519 密钥、手动导入公钥、从 GitHub 导入公钥、编辑和查看 `authorized_keys`，并关闭密码及键盘交互认证、SSH 转发和 X11 转发。支持 `ChannelTimeout` 的 OpenSSH 版本会在 session 空闲 10 分钟后断开；旧版本只检测失联客户端。
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/hanigege/scripts/main/alpine_root_ssh_key_manage.sh -o /tmp/alpine_root_ssh_key_manage.sh && chmod +x /tmp/alpine_root_ssh_key_manage.sh && /tmp/alpine_root_ssh_key_manage.sh
@@ -37,7 +37,7 @@ curl -fsSL https://raw.githubusercontent.com/hanigege/scripts/main/alpine_user_s
 
 文件：[`ubuntu_ssh_key_manage.sh`](./ubuntu_ssh_key_manage.sh)
 
-适用于 Ubuntu/Debian 系统的 root SSH 密钥登录管理。支持生成 ED25519 密钥、导入现有公钥、从 GitHub 导入公钥，并禁用密码、PAM 和键盘交互认证。
+适用于 Ubuntu/Debian 系统的 root SSH 密钥登录管理。支持生成 ED25519 密钥、导入现有公钥、从 GitHub 导入公钥，并禁用密码、键盘交互、SSH 转发和 X11 转发。支持 `ChannelTimeout` 的 OpenSSH 版本会在 session 空闲 10 分钟后断开；旧版本只检测失联客户端。应用前会校验 `sshd` 配置，并保留配置备份。
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/hanigege/scripts/main/ubuntu_ssh_key_manage.sh -o /tmp/ubuntu_ssh_key_manage.sh && chmod +x /tmp/ubuntu_ssh_key_manage.sh && sudo /tmp/ubuntu_ssh_key_manage.sh
@@ -47,7 +47,7 @@ curl -fsSL https://raw.githubusercontent.com/hanigege/scripts/main/ubuntu_ssh_ke
 
 文件：[`freebsd_ssh_key_manage.sh`](./freebsd_ssh_key_manage.sh)
 
-适用于 FreeBSD root 账户的 SSH 登录模式管理。支持生成密钥、导入公钥、从 GitHub 导入公钥、查看/编辑 `authorized_keys`，也支持恢复到仅密码登录模式。
+适用于 FreeBSD root 账户的 SSH 登录模式管理。支持生成密钥、导入公钥、从 GitHub 导入公钥、查看/编辑 `authorized_keys`，也支持恢复到仅密码登录模式。密钥与密码模式均关闭 SSH 转发和 X11 转发。支持 `ChannelTimeout` 的 OpenSSH 版本会在 session 空闲 10 分钟后断开；旧版本只检测失联客户端。
 
 ```sh
 fetch -o /tmp/freebsd_ssh_key_manage.sh https://raw.githubusercontent.com/hanigege/scripts/main/freebsd_ssh_key_manage.sh && chmod +x /tmp/freebsd_ssh_key_manage.sh && sh /tmp/freebsd_ssh_key_manage.sh
@@ -57,7 +57,7 @@ fetch -o /tmp/freebsd_ssh_key_manage.sh https://raw.githubusercontent.com/hanige
 
 文件：[`freebsd_user_ssh_manager.sh`](./freebsd_user_ssh_manager.sh)
 
-适用于 FreeBSD 普通用户的 SSH 登录管理。运行后先选择目标普通用户，再为该用户生成或导入公钥；脚本会禁用 root 登录和密码登录，适合更严格的 SSH 安全策略。
+适用于 FreeBSD 普通用户的 SSH 登录管理。运行后先选择目标普通用户，再为该用户生成或导入公钥；脚本会禁用 root 登录和密码登录，并关闭 SSH 转发和 X11 转发。支持 `ChannelTimeout` 的 OpenSSH 版本会在 session 空闲 10 分钟后断开；旧版本只检测失联客户端。
 
 ```sh
 fetch -o /tmp/freebsd_user_ssh_manager.sh https://raw.githubusercontent.com/hanigege/scripts/main/freebsd_user_ssh_manager.sh && chmod +x /tmp/freebsd_user_ssh_manager.sh && sh /tmp/freebsd_user_ssh_manager.sh
@@ -139,7 +139,7 @@ curl -fsSL https://raw.githubusercontent.com/hanigege/scripts/main/docker.sh -o 
 
 File: [`alpine_root_ssh_key_manage.sh`](./alpine_root_ssh_key_manage.sh)
 
-Interactive SSH key manager for the Alpine Linux root account. It can generate an ED25519 key pair, import an existing public key, import keys from GitHub, edit/view `authorized_keys`, and disable password login.
+Interactive SSH key manager for the Alpine Linux root account. It can generate an ED25519 key pair, import an existing public key, import keys from GitHub, edit/view `authorized_keys`, and disable password and keyboard-interactive login, forwarding, and X11. OpenSSH versions that support `ChannelTimeout` disconnect idle sessions after 10 minutes; older versions only detect unresponsive clients.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/hanigege/scripts/main/alpine_root_ssh_key_manage.sh -o /tmp/alpine_root_ssh_key_manage.sh && chmod +x /tmp/alpine_root_ssh_key_manage.sh && /tmp/alpine_root_ssh_key_manage.sh
@@ -159,7 +159,7 @@ curl -fsSL https://raw.githubusercontent.com/hanigege/scripts/main/alpine_user_s
 
 File: [`ubuntu_ssh_key_manage.sh`](./ubuntu_ssh_key_manage.sh)
 
-Interactive SSH key manager for Ubuntu/Debian servers. It can generate/import keys and harden `sshd_config` by disabling password, PAM, and keyboard-interactive authentication.
+Interactive SSH key manager for Ubuntu/Debian servers. It can generate/import keys and harden `sshd_config` by disabling password and keyboard-interactive authentication, forwarding, and X11. OpenSSH versions that support `ChannelTimeout` disconnect idle sessions after 10 minutes; older versions only detect unresponsive clients. It validates the configuration and keeps a backup before applying changes.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/hanigege/scripts/main/ubuntu_ssh_key_manage.sh -o /tmp/ubuntu_ssh_key_manage.sh && chmod +x /tmp/ubuntu_ssh_key_manage.sh && sudo /tmp/ubuntu_ssh_key_manage.sh
@@ -169,7 +169,7 @@ curl -fsSL https://raw.githubusercontent.com/hanigege/scripts/main/ubuntu_ssh_ke
 
 File: [`freebsd_ssh_key_manage.sh`](./freebsd_ssh_key_manage.sh)
 
-Interactive SSH login manager for the FreeBSD root account. It can generate/import keys, import keys from GitHub, view/edit `authorized_keys`, and switch back to password-only login if needed.
+Interactive SSH login manager for the FreeBSD root account. It can generate/import keys, import keys from GitHub, view/edit `authorized_keys`, and switch back to password-only login if needed. Both modes disable forwarding and X11. OpenSSH versions that support `ChannelTimeout` disconnect idle sessions after 10 minutes; older versions only detect unresponsive clients.
 
 ```sh
 fetch -o /tmp/freebsd_ssh_key_manage.sh https://raw.githubusercontent.com/hanigege/scripts/main/freebsd_ssh_key_manage.sh && chmod +x /tmp/freebsd_ssh_key_manage.sh && sh /tmp/freebsd_ssh_key_manage.sh
@@ -179,7 +179,7 @@ fetch -o /tmp/freebsd_ssh_key_manage.sh https://raw.githubusercontent.com/hanige
 
 File: [`freebsd_user_ssh_manager.sh`](./freebsd_user_ssh_manager.sh)
 
-Interactive SSH manager for a selected non-root FreeBSD user. It can generate/import keys for that user and apply a stricter policy that disables root login and password login.
+Interactive SSH manager for a selected non-root FreeBSD user. It can generate/import keys for that user and apply a stricter policy that disables root and password login, forwarding, and X11. OpenSSH versions that support `ChannelTimeout` disconnect idle sessions after 10 minutes; older versions only detect unresponsive clients.
 
 ```sh
 fetch -o /tmp/freebsd_user_ssh_manager.sh https://raw.githubusercontent.com/hanigege/scripts/main/freebsd_user_ssh_manager.sh && chmod +x /tmp/freebsd_user_ssh_manager.sh && sh /tmp/freebsd_user_ssh_manager.sh

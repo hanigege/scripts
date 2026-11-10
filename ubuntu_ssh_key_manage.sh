@@ -32,37 +32,54 @@ restart_ssh() {
 # 开启密钥登录模式并关闭密码登录
 sshkey_on() {
     local sshd_config="/etc/ssh/sshd_config"
-    
-    # 1. 先处理配置文件中通常已有的项
-    sed -i -e 's/^\s*#\?\s*PermitRootLogin .*/PermitRootLogin prohibit-password/' \
-           -e 's/^\s*#\?\s*PasswordAuthentication .*/PasswordAuthentication no/' \
-           -e 's/^\s*#\?\s*PubkeyAuthentication .*/PubkeyAuthentication yes/' \
-           -e 's/^\s*#\?\s*ChallengeResponseAuthentication .*/ChallengeResponseAuthentication no/' \
-           -e 's/^\s*#\?\s*KbdInteractiveAuthentication .*/KbdInteractiveAuthentication no/' \
-           -e 's/^\s*#\?\s*UsePAM .*/UsePAM no/' "$sshd_config"
+    local backup="${sshd_config}.bak"
+    local filtered new_config
+    local channel_timeout=""
+    if sshd -T -o ChannelTimeout=session=10m >/dev/null 2>&1; then
+        channel_timeout="ChannelTimeout session=10m"
+    else
+        echo -e "${gl_huang}提示: 当前 OpenSSH 不支持 ChannelTimeout；ClientAlive 仅会断开失联客户端，不会退出仍在线的空闲 shell。${gl_bai}" >&2
+    fi
+    cp -p "$sshd_config" "$backup" || return 1
+    filtered=$(mktemp "${sshd_config}.XXXXXX") || return 1
+    new_config=$(mktemp "${sshd_config}.XXXXXX") || { rm -f "$filtered"; return 1; }
 
-    # 2. 查缺补漏：如果文件中没有这些关键项，则追加到末尾，确保配置不重复
-    local configs=(
-        "PermitRootLogin prohibit-password"
-        "PasswordAuthentication no"
-        "PubkeyAuthentication yes"
-        "ChallengeResponseAuthentication no"
-        "KbdInteractiveAuthentication no"
-        "UsePAM no"
-    )
+    if ! awk 'BEGIN { IGNORECASE = 1 }
+        toupper($1) ~ /^(PERMITROOTLOGIN|PASSWORDAUTHENTICATION|PUBKEYAUTHENTICATION|CHALLENGERESPONSEAUTHENTICATION|KBDINTERACTIVEAUTHENTICATION|USEPAM|ALLOWTCPFORWARDING|ALLOWAGENTFORWARDING|X11FORWARDING|CLIENTALIVEINTERVAL|CLIENTALIVECOUNTMAX|CHANNELTIMEOUT)$/ { next }
+        { print }' "$sshd_config" > "$filtered"; then
+        rm -f "$filtered" "$new_config"
+        return 1
+    fi
 
-    for entry in "${configs[@]}"; do
-        local key="${entry%% *}"
-        if ! grep -qi "^\s*$key" "$sshd_config"; then
-            echo "$entry" >> "$sshd_config"
-        fi
-    done
+    {
+        cat <<'EOF'
+PermitRootLogin prohibit-password
+PasswordAuthentication no
+PubkeyAuthentication yes
+ChallengeResponseAuthentication no
+KbdInteractiveAuthentication no
+UsePAM no
+AllowTcpForwarding no
+AllowAgentForwarding no
+X11Forwarding no
+ClientAliveInterval 300
+ClientAliveCountMax 2
+EOF
+    } > "$new_config" || { rm -f "$filtered" "$new_config"; return 1; }
+    [ -z "$channel_timeout" ] || printf '%s\n' "$channel_timeout" >> "$new_config"
+    cat "$filtered" >> "$new_config" || { rm -f "$filtered" "$new_config"; return 1; }
+    chmod 600 "$new_config"
+    chown root:root "$new_config"
+    mv -f "$new_config" "$sshd_config" || { rm -f "$filtered"; return 1; }
+    rm -f "$filtered"
 
-    # 3. 清理干扰目录
-    rm -rf /etc/ssh/sshd_config.d/* /etc/ssh/ssh_config.d/*
-    
+    if ! sshd -t -f "$sshd_config"; then
+        cp -p "$backup" "$sshd_config"
+        echo -e "${gl_hong}sshd 配置校验失败，已恢复备份。${gl_bai}" >&2
+        return 1
+    fi
     restart_ssh
-    echo -e "${gl_lv}用户密钥登录模式已开启，已禁用密码、PAM 及键盘交互认证，重连生效${gl_bai}"
+    echo -e "${gl_lv}已启用密钥登录并关闭密码、键盘交互及 SSH 转发；支持时，session 空闲 10 分钟后断开。${gl_bai}"
 }
 
 # 生成新密钥对

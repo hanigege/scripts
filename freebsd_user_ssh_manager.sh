@@ -16,22 +16,41 @@ root_use() {
 
 # 重启 SSH 服务
 restart_ssh() {
+    sshd -t || return 1
     service sshd restart
 }
 
-# 核心修改函数：暴力去重
+# 在 sshd_config 顶部设置首个生效值，保留其他配置与 Include 文件。
 modify_sshd() {
     _param=$1
     _value=$2
     _conf="/etc/ssh/sshd_config"
-    
-    sed -i '' "/$_param/d" "$_conf"
-    echo "$_param $_value" >> "$_conf"
+    _filtered=$(mktemp "${_conf}.XXXXXX") || return 1
+    _new="${_filtered}.new"
+    if ! awk -v key="$_param" 'toupper($1) == toupper(key) { next } { print }' "$_conf" > "$_filtered"; then
+        rm -f "$_filtered"
+        return 1
+    fi
+    {
+        printf '%s %s\n' "$_param" "$_value"
+        cat "$_filtered"
+    } > "$_new" || { rm -f "$_filtered" "$_new"; return 1; }
+    chmod 600 "$_new" && chown root:wheel "$_new" || { rm -f "$_filtered" "$_new"; return 1; }
+    mv -f "$_new" "$_conf" || { rm -f "$_filtered"; return 1; }
+    rm -f "$_filtered"
+}
+
+set_session_timeout() {
+    if sshd -T -o ChannelTimeout=session=10m >/dev/null 2>&1; then
+        modify_sshd "ChannelTimeout" "session=10m"
+    else
+        printf "提示: 当前 OpenSSH 不支持 ChannelTimeout；ClientAlive 仅会断开失联客户端，不会退出仍在线的空闲 shell。\n" >&2
+    fi
 }
 
 # 开启密钥登录模式 (仅限普通用户，彻底关闭密码和 root 登录)
 sshkey_on() {
-    cp /etc/ssh/sshd_config /etc/ssh/sshd_config.bak 2>/dev/null
+    cp -p /etc/ssh/sshd_config /etc/ssh/sshd_config.bak || return 1
     
     modify_sshd "UsePAM" "no"
     modify_sshd "PermitRootLogin" "no"  # 核心：禁止 root 登录
@@ -39,8 +58,12 @@ sshkey_on() {
     modify_sshd "PubkeyAuthentication" "yes"
     modify_sshd "ChallengeResponseAuthentication" "no"
     modify_sshd "KbdInteractiveAuthentication" "no"
-    
-    [ -d "/etc/ssh/sshd_config.d" ] && rm -rf /etc/ssh/sshd_config.d/* 2>/dev/null
+    modify_sshd "AllowTcpForwarding" "no"
+    modify_sshd "AllowAgentForwarding" "no"
+    modify_sshd "X11Forwarding" "no"
+    modify_sshd "ClientAliveInterval" "300"
+    modify_sshd "ClientAliveCountMax" "2"
+    set_session_timeout
     
     restart_ssh
     printf "${gl_lv}已切换至：仅限普通用户密钥登录 (Root 及密码功能已关闭)${gl_bai}\n"
@@ -48,12 +71,19 @@ sshkey_on() {
 
 # 恢复密码登录模式 (仅限普通用户密码，禁用证书和 root)
 ssh_password_on() {
+    cp -p /etc/ssh/sshd_config /etc/ssh/sshd_config.bak || return 1
     modify_sshd "UsePAM" "yes"
     modify_sshd "PermitRootLogin" "no"  # 核心：密码模式下也禁止 root
     modify_sshd "PasswordAuthentication" "yes"
     modify_sshd "PubkeyAuthentication" "no"
     modify_sshd "ChallengeResponseAuthentication" "yes"
     modify_sshd "KbdInteractiveAuthentication" "yes"
+    modify_sshd "AllowTcpForwarding" "no"
+    modify_sshd "AllowAgentForwarding" "no"
+    modify_sshd "X11Forwarding" "no"
+    modify_sshd "ClientAliveInterval" "300"
+    modify_sshd "ClientAliveCountMax" "2"
+    set_session_timeout
     
     restart_ssh
     printf "${gl_huang}已切换至：仅限普通用户密码登录 (Root 及证书登录已禁用)${gl_bai}\n"
@@ -62,7 +92,7 @@ ssh_password_on() {
 # 初始化获取目标普通用户
 init_target_user() {
     while true; do
-        printf "${gl_huang}请输入要配置证书登录的普通用户名 (不可用 root): ${gl_bai}"
+        printf "${gl_huang}请输入要配置公钥登录的普通用户名 (不可用 root): ${gl_bai}"
         read target_user
         if id "$target_user" >/dev/null 2>&1; then
             if [ "$target_user" = "root" ]; then
@@ -100,7 +130,7 @@ sshkey_panel() {
         if [ "$_p_stat" = "no" ] && [ "$_r_stat" = "no" ]; then
             _show_stat="${gl_hong}纯净密钥模式 (禁密码, 禁Root)${gl_bai}"
         elif [ "$_k_stat" = "no" ] && [ "$_r_stat" = "no" ]; then
-            _show_stat="${gl_lv}普通密码模式 (禁证书, 禁Root)${gl_bai}"
+            _show_stat="${gl_lv}普通密码模式 (禁用公钥认证, 禁Root)${gl_bai}"
         else
             _show_stat="${gl_huang}未锁定状态 (Root可能开启)${gl_bai}"
         fi
@@ -115,7 +145,7 @@ sshkey_panel() {
         echo "3. 为 ${target_user} 从 GitHub 导入公钥"
         echo "4. 查看已存公钥内容 (authorized_keys)"
         echo "5. 编辑公钥文件 (vi)"
-        echo "6. 恢复密码登录 (仅限密码，禁用证书)"
+        echo "6. 恢复密码登录 (仅限密码，禁用公钥认证)"
         echo "0. 退出"
         echo "------------------------------------------------"
         echo "当前已存公钥数量: ${_key_count}"
