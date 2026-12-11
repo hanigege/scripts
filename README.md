@@ -134,6 +134,16 @@ curl -fsSL https://raw.githubusercontent.com/hanigege/scripts/main/docker.sh -o 
 ```
 
 
+### 新机器初始化
+
+文件：[`server_setup.sh`](./server_setup.sh)
+
+交互式菜单，一键全部或分别安装：SSH（GitHub 公钥导入、改端口、安全加固）、tmux（安装+配置）、Neovim（安装+格式化配置）。支持 Debian/Ubuntu、Alpine，SSH 模块需 root。
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/hanigege/scripts/main/server_setup.sh -o /tmp/server_setup.sh && bash /tmp/server_setup.sh
+```
+
 ### FlClash 脚本
 
 文件：[`clash/FlClash.js`](./clash/FlClash.js)
@@ -264,3 +274,14 @@ A Makeself self-extracting installer; its contents are available in plain text u
 ```sh
 curl -fsSL https://raw.githubusercontent.com/hanigege/scripts/main/docker.sh -o /tmp/docker.sh && chmod +x /tmp/docker.sh && /tmp/docker.sh --check && sudo /tmp/docker.sh
 ```
+
+### New server setup
+
+File: [`server_setup.sh`](./server_setup.sh)
+
+Interactive menu to install everything at once or separately: SSH (GitHub public key import, port change, hardening), tmux (install + config), Neovim (install + formatting config). Supports Debian/Ubuntu and Alpine; the SSH module needs root.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/hanigege/scripts/main/server_setup.sh -o /tmp/server_setup.sh && bash /tmp/server_setup.sh
+```
+

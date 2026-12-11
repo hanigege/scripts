@@ -1,0 +1,533 @@
+#!/usr/bin/env bash
+# 新机器初始化：SSH 公钥+端口+加固 / tmux / Neovim
+# 交互菜单：一键全部，或分别安装。支持 Debian/Ubuntu、Alpine（RHEL 系尽力）。
+# 用法：bash server_setup.sh    （SSH 模块需要 root；tmux/nvim 配置写到目标用户家目录）
+
+set -u
+
+# ---------- 基础 ----------
+say()  { printf '\033[1;36m%s\033[0m\n' "$*"; }
+warn() { printf '\033[1;33m警告: %s\033[0m\n' "$*" >&2; }
+err()  { printf '\033[1;31m错误: %s\033[0m\n' "$*" >&2; }
+ask()  { # ask 提示 默认值 -> REPLY
+    local prompt="$1" def="${2:-}"
+    if [ -n "$def" ]; then
+        read -r -p "$prompt [$def]: " REPLY || REPLY=""
+        REPLY="${REPLY:-$def}"
+    else
+        read -r -p "$prompt: " REPLY || REPLY=""
+    fi
+}
+confirm() { # confirm 提示 -> 0/1，默认否
+    local ans
+    read -r -p "$1 [y/N]: " ans || return 1
+    case "$ans" in y|Y|yes|YES) return 0 ;; *) return 1 ;; esac
+}
+
+detect_os() {
+    OS_ID="unknown"; OS_LIKE=""
+    if [ -r /etc/os-release ]; then
+        # shellcheck disable=SC1091
+        . /etc/os-release
+        OS_ID="${ID:-unknown}"; OS_LIKE="${ID_LIKE:-}"
+    fi
+    case "$OS_ID $OS_LIKE" in
+        *alpine*) PKG="apk" ;;
+        *debian*|*ubuntu*) PKG="apt" ;;
+        *rhel*|*centos*|*fedora*|*rocky*|*alma*) PKG="dnf" ;;
+        *) PKG="unknown" ;;
+    esac
+}
+
+pkg_install() {
+    case "$PKG" in
+        apt) DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$@" ;;
+        apk) apk add --no-cache "$@" ;;
+        dnf) dnf install -y -q "$@" ;;
+        *) err "不支持的系统（$OS_ID），请手动安装: $*"; return 1 ;;
+    esac
+}
+
+# 目标用户：root 运行时取 SUDO_USER，否则当前用户；配置写其家目录
+TARGET_USER="${SUDO_USER:-$(id -un)}"
+TARGET_HOME="$(getent passwd "$TARGET_USER" 2>/dev/null | cut -d: -f6)"
+[ -n "$TARGET_HOME" ] || TARGET_HOME="$HOME"
+
+backup_file() { # 存在则带时间戳备份
+    [ -e "$1" ] || return 0
+    local bak="$1.bak.$(date +%Y%m%d%H%M%S)"
+    cp -a "$1" "$bak" && say "已备份 $1 -> $bak"
+}
+
+# ---------- SSH ----------
+valid_pubkey_file() { # 文件里至少一把 ssh-keygen 能验过的公钥
+    local f="$1" line tmp ok=1
+    [ -s "$f" ] || return 1
+    tmp="$(mktemp)" || return 1
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in ''|'#'*) continue ;; esac
+        printf '%s\n' "$line" > "$tmp"
+        if ssh-keygen -l -f "$tmp" >/dev/null 2>&1; then ok=0; break; fi
+    done < "$f"
+    rm -f "$tmp"
+    return $ok
+}
+
+show_keys() { # 显示数量与指纹
+    local f="$1" line tmp n=0
+    tmp="$(mktemp)" || return 1
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in ''|'#'*) continue ;; esac
+        printf '%s\n' "$line" > "$tmp"
+        if ssh-keygen -l -f "$tmp" 2>/dev/null; then n=$((n+1)); fi
+    done < "$f"
+    rm -f "$tmp"
+    say "共 $n 把有效公钥"
+    [ "$n" -gt 0 ]
+}
+
+append_keys() { # append_keys 来源文件 authorized_keys，去重追加
+    local src="$1" dst="$2" line added=0 skipped=0
+    mkdir -p "$(dirname "$dst")"; chmod 700 "$(dirname "$dst")"
+    touch "$dst"; chmod 600 "$dst"
+    # 保证末尾有换行，避免新钥匙和最后一行粘连
+    if [ -s "$dst" ] && [ -n "$(tail -c 1 "$dst")" ]; then printf '\n' >> "$dst"; fi
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in ''|'#'*) continue ;; esac
+        if grep -qxF "$line" "$dst"; then skipped=$((skipped+1));
+        else printf '%s\n' "$line" >> "$dst"; added=$((added+1)); fi
+    done < "$src"
+    say "新增 $added 把，已存在跳过 $skipped 把"
+}
+
+setup_ssh() {
+    say "=== SSH：GitHub 公钥 + 改端口 + 加固 ==="
+    if [ "$(id -u)" -ne 0 ]; then err "SSH 模块需要 root 运行"; return 1; fi
+    command -v ssh-keygen >/dev/null || pkg_install openssh-client 2>/dev/null || pkg_install openssh-keygen || return 1
+    command -v curl >/dev/null || pkg_install curl || return 1
+
+    local root_home auth_keys
+    root_home="$(getent passwd root | cut -d: -f6)"; root_home="${root_home:-/root}"
+    auth_keys="$root_home/.ssh/authorized_keys"
+
+    # 1) GitHub 公钥导入（校验+指纹确认，防打错用户名给陌生人开门）
+    ask "GitHub 用户名" "hanigege"; local gh_user="$REPLY"
+    if ! printf '%s' "$gh_user" | grep -Eq '^[A-Za-z0-9-]{1,39}$'; then
+        err "GitHub 用户名不合法"; return 1
+    fi
+    local tmp_keys; tmp_keys="$(mktemp)" || return 1
+    if ! curl -fsSL --max-time 15 -o "$tmp_keys" "https://github.com/${gh_user}.keys" || [ ! -s "$tmp_keys" ]; then
+        err "下载 https://github.com/${gh_user}.keys 失败或为空，未做任何修改"
+        rm -f "$tmp_keys"; return 1
+    fi
+    say "从 GitHub 用户 $gh_user 下载到以下公钥："
+    if ! show_keys "$tmp_keys"; then
+        err "下载内容里没有有效公钥，未做任何修改"; rm -f "$tmp_keys"; return 1
+    fi
+    if ! confirm "确认这些指纹是你自己的钥匙，导入到 root 的 authorized_keys？"; then
+        warn "已取消，未做任何修改"; rm -f "$tmp_keys"; return 1
+    fi
+    append_keys "$tmp_keys" "$auth_keys"
+    rm -f "$tmp_keys"
+
+    # 2) 关密码前硬校验
+    if ! valid_pubkey_file "$auth_keys"; then
+        err "$auth_keys 里没有有效公钥，中止：不会关闭密码登录"
+        return 1
+    fi
+
+    # 3) SSH 端口
+    ask "SSH 端口" "10521"; local ssh_port="$REPLY"
+    case "$ssh_port" in *[!0-9]*|'') err "端口必须是数字"; return 1 ;; esac
+    if [ "$ssh_port" -lt 1024 ] || [ "$ssh_port" -gt 65535 ]; then
+        err "端口请用 1024-65535"; return 1
+    fi
+    if command -v ss >/dev/null && ss -tln 2>/dev/null | grep -Eq "[:.]${ssh_port}[[:space:]]" \
+       && ! ss -tlnp 2>/dev/null | grep -E "[:.]${ssh_port}[[:space:]]" | grep -q sshd; then
+        err "端口 $ssh_port 已被其它服务占用"; return 1
+    fi
+    warn "改端口前先确认云厂商安全组/防火墙已放行 $ssh_port，否则改完连不上"
+
+    # 4) 生成新 sshd_config：顶部前置指令（首个生效值优先，压过 Include），
+    #    删除全局段同名旧指令，Match 块原样保留
+    local sshd_config="/etc/ssh/sshd_config" tmp_cfg
+    [ -f "$sshd_config" ] || { err "找不到 $sshd_config"; return 1; }
+    backup_file "$sshd_config"
+    tmp_cfg="$(mktemp "$(dirname "$sshd_config")/.sshd_config.XXXXXX")" || return 1
+    {
+        printf '# 由 server_setup.sh 生成 %s\n' "$(date '+%Y-%m-%d %H:%M:%S')"
+        printf 'Port %s\n' "$ssh_port"
+        printf 'PermitRootLogin prohibit-password\n'
+        printf 'PubkeyAuthentication yes\n'
+        printf 'PasswordAuthentication no\n'
+        printf 'KbdInteractiveAuthentication no\n'
+        printf 'ChallengeResponseAuthentication no\n'
+        printf 'PermitEmptyPasswords no\n'
+        printf 'MaxAuthTries 3\n'
+        printf 'LoginGraceTime 30\n'
+        printf 'X11Forwarding no\n'
+        printf 'AllowAgentForwarding no\n'
+        awk '
+            BEGIN { IGNORECASE=1; in_match=0 }
+            /^[[:space:]]*Match[[:space:]]/ { in_match=1 }
+            !in_match && /^[[:space:]]*(Port|PermitRootLogin|PubkeyAuthentication|PasswordAuthentication|KbdInteractiveAuthentication|ChallengeResponseAuthentication|PermitEmptyPasswords|MaxAuthTries|LoginGraceTime|X11Forwarding|AllowAgentForwarding)[[:space:]]/ { next }
+            { print }
+        ' "$sshd_config"
+    } > "$tmp_cfg"
+    chmod 600 "$tmp_cfg"
+    if ! sshd -t -f "$tmp_cfg"; then
+        err "新配置校验失败，未替换原配置（备份在 ${sshd_config}.bak.*）"
+        rm -f "$tmp_cfg"; return 1
+    fi
+    mv "$tmp_cfg" "$sshd_config"
+
+    # SELinux 强制模式下给新端口打标签
+    if command -v getenforce >/dev/null && [ "$(getenforce)" = "Enforcing" ] && command -v semanage >/dev/null; then
+        semanage port -a -t ssh_port_t -p tcp "$ssh_port" 2>/dev/null \
+            || semanage port -m -t ssh_port_t -p tcp "$ssh_port" 2>/dev/null \
+            || warn "SELinux 端口标签设置失败，sshd 可能起不来"
+    fi
+
+    # 5) 重启 SSH（含 Ubuntu ssh.socket 激活的情况）
+    if command -v systemctl >/dev/null; then
+        if systemctl cat ssh.socket >/dev/null 2>&1; then
+            mkdir -p /etc/systemd/system/ssh.socket.d
+            printf '[Socket]\nListenStream=\nListenStream=%s\n' "$ssh_port" \
+                > /etc/systemd/system/ssh.socket.d/override.conf
+            systemctl daemon-reload
+            systemctl restart ssh.socket 2>/dev/null || true
+        fi
+        systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null \
+            || { err "SSH 服务重启失败，请勿断开当前会话，检查配置与备份"; return 1; }
+    elif command -v rc-service >/dev/null; then
+        rc-service sshd restart || { err "SSH 服务重启失败，请勿断开当前会话"; return 1; }
+    else
+        warn "未识别服务管理器，请手动重启 sshd"
+    fi
+
+    say "SSH 已改到端口 $ssh_port，仅公钥登录。"
+    warn "先不要断开当前会话！另开一个终端验证能登录再关： ssh -p $ssh_port root@<本机IP>"
+}
+
+# ---------- tmux ----------
+setup_tmux() {
+    say "=== tmux 安装与配置 ==="
+    command -v tmux >/dev/null || pkg_install tmux || return 1
+    local conf="$TARGET_HOME/.tmux.conf"
+    backup_file "$conf"
+    # 配置出自 https://purodn.eu.org/posts/linux/tmux-basic-config/
+    # 审计修正：default-terminal 用 tmux-256color（terminfo 有才用），
+    # 补 escape-time/focus-events/history-limit（nvim 延迟与回滚）
+    local term="xterm-256color"
+    infocmp tmux-256color >/dev/null 2>&1 && term="tmux-256color"
+    cat > "$conf" <<EOF
+# --- 基础设置 ---
+set -g mouse off
+set -g base-index 1
+set -g pane-base-index 1
+set -g renumber-windows on
+set -g history-limit 50000
+set -sg escape-time 10
+set -g focus-events on
+
+# --- 状态栏美化（通用无乱码版） ---
+set -g status-style "bg=#282c34,fg=#abb2bf"
+set -g status-left-length 30
+set -g status-left "#[bg=#61afef,fg=#282c34,bold] #S #[bg=default,fg=#61afef] "
+
+# vi 风格复制模式，y 复制并同步到系统剪贴板（OSC 52）
+setw -g mode-keys vi
+bind-key -T copy-mode-vi y send-keys -X copy-selection-and-cancel
+set -s set-clipboard on
+
+# 颜色与转义支持
+set -g default-terminal "$term"
+set-option -ga terminal-overrides ",xterm-256color:Tc"
+
+# Ctrl+a 后按 r 重读配置
+bind r source-file ~/.tmux.conf \; display-message "Config reloaded!"
+
+# --- 快捷键优化：前缀键 Ctrl+b 改 Ctrl+a ---
+unbind C-b
+set -g prefix C-a
+bind C-a send-prefix
+bind C-l send-keys C-l \; clear-history \; display-message "Screen and scrollback buffer cleared!"
+EOF
+    chown "$TARGET_USER" "$conf" 2>/dev/null || true
+    tmux -V
+    say "tmux 配置已写入 $conf（前缀键 Ctrl+a）"
+}
+
+# ---------- Neovim ----------
+nvim_version_ok() {
+    command -v nvim >/dev/null || return 1
+    local v major minor
+    v="$(nvim --version 2>/dev/null | head -1 | sed -n 's/^NVIM v\([0-9]*\)\.\([0-9]*\).*/\1 \2/p')"
+    major="${v%% *}"; minor="${v##* }"
+    [ -n "$major" ] || return 1
+    [ "$major" -gt 0 ] || [ "$minor" -ge 10 ]
+}
+
+install_nvim_tarball() {
+    # 官方 tar.gz，下载后用官方 sha256sum.txt 校验
+    local arch file url tmpdir
+    case "$(uname -m)" in
+        x86_64|amd64) arch="x86_64" ;;
+        aarch64|arm64) arch="arm64" ;;
+        *) err "不支持的架构 $(uname -m)"; return 1 ;;
+    esac
+    file="nvim-linux-${arch}.tar.gz"
+    url="https://github.com/neovim/neovim/releases/latest/download/${file}"
+    tmpdir="$(mktemp -d)" || return 1
+    say "下载官方 Neovim tar.gz（$arch）..."
+    curl -fsSL -o "$tmpdir/$file" "$url" || { err "下载失败"; rm -rf "$tmpdir"; return 1; }
+    if curl -fsSL -o "$tmpdir/sha256sum.txt" \
+        "https://github.com/neovim/neovim/releases/latest/download/sha256sum.txt" 2>/dev/null; then
+        (cd "$tmpdir" && grep " ${file}\$" sha256sum.txt | sha256sum -c -) \
+            || { err "SHA256 校验失败，已中止"; rm -rf "$tmpdir"; return 1; }
+    else
+        warn "拿不到官方 sha256sum.txt，跳过校验"
+    fi
+    rm -rf "/opt/nvim-linux-${arch}"
+    tar xzf "$tmpdir/$file" -C /opt || { rm -rf "$tmpdir"; return 1; }
+    ln -sf "/opt/nvim-linux-${arch}/bin/nvim" /usr/local/bin/nvim
+    rm -rf "$tmpdir"
+}
+
+setup_nvim() {
+    say "=== Neovim 安装与配置 ==="
+    case "$PKG" in
+        apt) pkg_install neovim git curl nodejs npm jq || return 1 ;;
+        apk) pkg_install neovim git curl nodejs npm jq || return 1 ;;
+        dnf) pkg_install neovim git curl nodejs npm jq || return 1 ;;
+        *) err "不支持的系统（$OS_ID）"; return 1 ;;
+    esac
+    if ! nvim_version_ok; then
+        warn "仓库 Neovim 版本低于 0.10，改用官方 tar.gz"
+        install_nvim_tarball || return 1
+    fi
+    nvim --version | head -1
+
+    # prettier（格式化依赖）；失败不阻断，提示手动装
+    if ! command -v prettier >/dev/null; then
+        npm install -g prettier || warn "prettier 安装失败，可稍后手动 npm install -g prettier（国内慢可换 npmmirror 源）"
+    fi
+    # stylua（配置里 lua 格式化要用，原文漏装，这里补上）
+    if ! command -v stylua >/dev/null; then
+        local sarch
+        case "$(uname -m)" in
+            x86_64|amd64) sarch="x86_64" ;;
+            aarch64|arm64) sarch="aarch64" ;;
+            *) sarch="" ;;
+        esac
+        if [ -n "$sarch" ]; then
+            local stmp; stmp="$(mktemp -d)"
+            if curl -fsSL -o "$stmp/stylua.zip" \
+                "https://github.com/JohnnyMorganz/StyLua/releases/latest/download/stylua-linux-${sarch}.zip" \
+                && (command -v unzip >/dev/null || pkg_install unzip) \
+                && unzip -oq "$stmp/stylua.zip" -d "$stmp" \
+                && install -m 755 "$stmp/stylua" /usr/local/bin/stylua; then
+                say "stylua 已安装"
+            else
+                warn "stylua 安装失败，lua 文件格式化将不可用，其余不受影响"
+            fi
+            rm -rf "$stmp"
+        fi
+    fi
+
+    # 配置：备份旧配置（不像原文直接 rm -rf）
+    local cfg_dir="$TARGET_HOME/.config/nvim"
+    if [ -e "$cfg_dir" ]; then
+        local bak="${cfg_dir}.bak.$(date +%Y%m%d%H%M%S)"
+        mv "$cfg_dir" "$bak" && say "旧 nvim 配置已备份到 $bak"
+    fi
+    mkdir -p "$cfg_dir"
+    # init.lua 出自 https://purodn.eu.org/posts/linux/nvim-format-toolkit-cross-platform-2026/
+    cat > "$cfg_dir/init.lua" <<'LUAEOF'
+-- Basic settings
+vim.g.mapleader = ";"
+local opt = vim.opt
+opt.number = true
+opt.relativenumber = true
+opt.cursorline = true
+opt.termguicolors = true
+opt.encoding = "utf-8"
+opt.mouse = "a"
+opt.timeoutlen = 800
+opt.splitright = true
+opt.splitbelow = true
+
+-- Install lazy.nvim
+local lazypath = vim.fn.stdpath("data") .. "/lazy/lazy.nvim"
+if not (vim.uv or vim.loop).fs_stat(lazypath) then
+  vim.fn.system({
+    "git",
+    "clone",
+    "--filter=blob:none",
+    "https://github.com/folke/lazy.nvim.git",
+    "--branch=stable",
+    lazypath,
+  })
+end
+vim.opt.rtp:prepend(lazypath)
+
+-- Plugins
+require("lazy").setup({
+  spec = {
+    -- 1. Theme
+    {
+      "navarasu/onedark.nvim",
+      lazy = false,
+      priority = 1000,
+      config = function()
+        require("onedark").setup({ style = "dark" })
+        require("onedark").load()
+        local hl = vim.api.nvim_set_hl
+        hl(0, "Normal", { bg = "#1e2127", fg = "#abb2bf" })
+        hl(0, "NonText", { bg = "#1e2127", fg = "#3b4048" })
+        hl(0, "CursorLine", { bg = "#2c313a" })
+        hl(0, "Visual", { bg = "#3e4452" })
+        hl(0, "Search", { bg = "#61afef", fg = "#1e2127" })
+        hl(0, "IncSearch", { bg = "#98c379", fg = "#1e2127" })
+      end,
+    },
+    -- 2. File tree
+    {
+      "nvim-tree/nvim-tree.lua",
+      dependencies = { "nvim-tree/nvim-web-devicons" },
+      config = function()
+        require("nvim-tree").setup({
+          view = { width = 30, side = "left" },
+          renderer = { indent_markers = { enable = true } },
+        })
+      end,
+    },
+    -- 3. Remote clipboard (OSC 52)
+    {
+      "ojroques/nvim-osc52",
+      config = function()
+        require("osc52").setup()
+        vim.api.nvim_create_autocmd("TextYankPost", {
+          callback = function()
+            if vim.v.event.operator == "y" and vim.v.event.regname == "" then
+              require("osc52").copy_register("")
+            end
+          end,
+        })
+      end,
+    },
+    -- 4. Formatting
+    {
+      "stevearc/conform.nvim",
+      lazy = false,
+      config = function()
+        require("conform").setup({
+          formatters_by_ft = {
+            lua = { "stylua" },
+            json = { "jq" },
+            yaml = { "prettier" },
+            html = { "prettier" },
+            css = { "prettier" },
+            javascript = { "prettier" },
+            typescript = { "prettier" },
+            markdown = { "prettier" },
+          },
+          formatters = {
+            jq = {
+              command = "jq",
+              args = { "--indent", "2", "." },
+              stdin = true,
+            },
+          },
+          format_on_save = {
+            timeout_ms = 3000,
+            lsp_format = "fallback",
+          },
+          notify_on_error = true,
+        })
+      end,
+    },
+  },
+})
+
+-- Keymaps
+local map = vim.keymap.set
+map("n", "<leader>w", ":w<CR>", { silent = true })
+map("n", "<leader>q", ":q<CR>", { silent = true })
+map("n", "<CR>", ":noh<CR><CR>", { silent = true })
+
+-- Toggle or focus file tree: ;t
+map("n", "<leader>t", function()
+  local view = require("nvim-tree.view")
+  if view.is_visible() then
+    if vim.api.nvim_get_current_win() == view.get_winnr() then
+      vim.cmd("wincmd p")
+    else
+      vim.cmd("NvimTreeFocus")
+    end
+  else
+    vim.cmd("NvimTreeToggle")
+  end
+end, { silent = true })
+
+-- Format manually: ;f / F3
+local function format_buffer()
+  require("conform").format({
+    async = false,
+    timeout_ms = 3000,
+    lsp_format = "fallback",
+  }, function(err)
+    if err then
+      vim.notify("Format failed: " .. err, vim.log.levels.ERROR)
+    else
+      vim.notify("Format done", vim.log.levels.INFO)
+    end
+  end)
+end
+map({ "n", "v" }, "<leader>f", format_buffer, { silent = true })
+map({ "n", "v" }, "<F3>", format_buffer, { silent = true })
+
+-- Window navigation
+map("n", "<C-h>", "<C-w>h")
+map("n", "<C-l>", "<C-w>l")
+map("n", "<C-j>", "<C-w>j")
+map("n", "<C-k>", "<C-w>k")
+LUAEOF
+    chown -R "$TARGET_USER" "$TARGET_HOME/.config" 2>/dev/null || true
+
+    # 首次同步插件（以目标用户身份，避免文件属主错乱）
+    say "同步 Neovim 插件（首次需要联网拉 GitHub）..."
+    if [ "$(id -u)" -eq 0 ] && [ "$TARGET_USER" != "root" ]; then
+        su - "$TARGET_USER" -c 'nvim --headless "+Lazy! sync" +qa' \
+            || warn "插件同步未完成，首次打开 nvim 时会自动继续，或手动 :Lazy sync"
+    else
+        nvim --headless "+Lazy! sync" +qa \
+            || warn "插件同步未完成，首次打开 nvim 时会自动继续，或手动 :Lazy sync"
+    fi
+    say "Neovim 配置完成：;t 文件树，;f/F3 格式化，;w 保存，;q 退出"
+}
+
+# ---------- 菜单 ----------
+detect_os
+say "新机器初始化（系统: $OS_ID，目标用户: $TARGET_USER）"
+while true; do
+    cat <<'MENU'
+
+请选择：
+  1) 一键全部（SSH + tmux + Neovim）
+  2) SSH：GitHub 公钥导入 + 改端口 + 安全加固
+  3) tmux 安装与配置
+  4) Neovim 安装与配置
+  0) 退出
+MENU
+    read -r -p "输入选项: " choice || break
+    case "$choice" in
+        1) setup_ssh; setup_tmux; setup_nvim ;;
+        2) setup_ssh ;;
+        3) setup_tmux ;;
+        4) setup_nvim ;;
+        0) break ;;
+        *) warn "无效选项" ;;
+    esac
+done
+say "完成。"
