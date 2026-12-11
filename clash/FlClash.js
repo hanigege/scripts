@@ -5,10 +5,12 @@
 // 「回家」分组里手动选一次即可，之后会记住选择。
 
 const main = (config) => {
-  // 家里内网网段，按需改
-  const HOME_CIDRS = ["10.20.20.0/24"];
-  // 家里 DNS，按需改，不需要改成 ""
-  const HOME_DNS = "10.20.20.6";
+  // 内网网段：默认全部私有网段都走回家节点，任何家里内网段
+  // 都不用改。知道自家网段的可以改成自家的，如 ["10.20.20.0/24"]，
+  // 这样在别人 WiFi 下访问对方局域网设备不受影响。
+  const HOME_CIDRS = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"];
+  // 家里 DNS（如网关地址），填了才能解析内网域名，不需要留空
+  const HOME_DNS = "";
 
   const proxies = Array.isArray(config["proxies"]) ? config["proxies"] : [];
   const names = proxies.filter((p) => p && p.name).map((p) => p.name);
@@ -30,11 +32,9 @@ const main = (config) => {
   const rules = [];
   HOME_CIDRS.forEach((c) => rules.push("IP-CIDR," + c + "," + target + ",no-resolve"));
   rules.push(
-    "DOMAIN-SUFFIX,lan,DIRECT",
-    "DOMAIN-SUFFIX,local,DIRECT",
+    "DOMAIN-SUFFIX,lan," + target,
+    "DOMAIN-SUFFIX,local," + target,
     "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
-    "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
-    "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve",
     "GEOSITE,cn,DIRECT",
     "GEOIP,cn,DIRECT,no-resolve",
     "MATCH," + target
