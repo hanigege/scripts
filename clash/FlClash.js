@@ -3,10 +3,9 @@ const main = (config) => {
   // ================================================================
   // FlClash / Mihomo 分流脚本（hanigege/scripts 版）
   //
-  // 基于 n0de-sudo/Perfect-Rules 的 Clash/FlClash.js 审计修改，
-  // 上游出处：https://github.com/n0de-sudo/Perfect-Rules
-  // 本版改动：回家内网规则置顶、DNS 防泄漏口径、供应链钉版本、
-  // 以及审计发现的安全设置修正。详见仓库 README。
+  // 来源：https://github.com/n0de-sudo/Perfect-Rules（审计修改版）
+  // 本版改动：回家内网规则置顶、DNS 防泄漏口径、安全设置修正，
+  // 规则集自托管于本仓库。详见仓库 README。
   //
   // ★★★ 使用前只改下面这一处 ★★★
   // HOME_NODE 填你回家节点的准确名称（与订阅里节点名一字不差）。
@@ -52,7 +51,7 @@ const main = (config) => {
   }
 
   // ================================================================
-  // FlClash / Mihomo Perfect-Rules v1.0
+  // FlClash / Mihomo 分流脚本
   //
   // Architecture:
   //
@@ -62,7 +61,7 @@ const main = (config) => {
   //          ↓
   //   Dynamic Region Groups
   //          ↓
-  //   Perfect-Rules Service Groups
+  //   Service Groups
   //          ↓
   //   Remote Rule Providers
   //
@@ -371,76 +370,6 @@ const main = (config) => {
   const originalGroups = Array.isArray(config["proxy-groups"])
     ? config["proxy-groups"]
     : [];
-
-
-  // ================================================================
-  // 9. Perfect-Rules icon CDN
-  // ================================================================
-
-  const iconBaseURL =
-    "https://cdn.jsdelivr.net/gh/n0de-sudo/Perfect-Rules@04a2304f5581684f3362083803193b2e4a38f3d5/Clash/icons/"; // 钉住已审计的上游 commit，不跟随 main 静默变更
-
-
-  const groupIcons = {
-
-    "一键代理": "Proxy.png",
-
-    "国内直连": "China.png",
-
-    "AI": "AI.png",
-
-    "YouTube": "YouTube.png",
-
-    "Google": "Google.png",
-
-    "GitHub": "GitHub.png",
-
-    "网络检测": "Network-test.png",
-
-    "Netflix": "Netflix.png",
-
-    "Spotify": "Spotify.png",
-
-    "Steam": "Steam.png",
-
-    "Telegram": "Telegram.png",
-
-    "TikTok": "TikTok.png",
-
-    "Apple": "Apple.png",
-
-    "Microsoft": "Microsoft.png",
-
-    "香港": "Hong_Kong.png",
-
-    "台湾": "Taiwan.png",
-
-    "日本": "Japan.png",
-
-    "新加坡": "Singapore.png",
-
-    "韩国": "Korea.png",
-
-    "美国": "United_States.png",
-
-    "加拿大": "Other.png",
-
-    "英国": "Other.png",
-
-    "其他地区": "Other.png"
-
-  };
-
-
-  function getGroupIcon(name) {
-
-    if (!groupIcons[name]) {
-      return undefined;
-    }
-
-    return iconBaseURL + groupIcons[name];
-
-  }
 
 
   // ================================================================
@@ -941,7 +870,7 @@ const main = (config) => {
   // ================================================================
 
   const ruleBaseURL =
-    "https://cdn.jsdelivr.net/gh/n0de-sudo/Perfect-Rules@04a2304f5581684f3362083803193b2e4a38f3d5/Clash/rules/"; // 同上，钉版本
+    "https://raw.githubusercontent.com/hanigege/scripts/main/clash/rules/"; // 规则集自托管于本仓库，不拉第三方
 
 
   // ================================================================
@@ -1286,13 +1215,6 @@ const main = (config) => {
     };
 
 
-    const icon =
-      getGroupIcon(region);
-
-
-    if (icon) {
-      group["icon"] = icon;
-    }
 
 
     regionGroups.push(group);
@@ -1325,16 +1247,6 @@ const main = (config) => {
   };
 
 
-  const domesticIcon =
-    getGroupIcon("国内直连");
-
-
-  if (domesticIcon) {
-
-    domesticDirectGroup["icon"] =
-      domesticIcon;
-
-  }
 
 
   // ================================================================
@@ -1355,16 +1267,6 @@ const main = (config) => {
   };
 
 
-  const mainIcon =
-    getGroupIcon("一键代理");
-
-
-  if (mainIcon) {
-
-    mainSelector["icon"] =
-      mainIcon;
-
-  }
 
 
   // ================================================================
@@ -1387,13 +1289,6 @@ const main = (config) => {
     };
 
 
-    const icon =
-      getGroupIcon(name);
-
-
-    if (icon) {
-      group["icon"] = icon;
-    }
 
 
     return group;
@@ -1435,9 +1330,9 @@ const main = (config) => {
   //
   //   Airport basic groups
   //          ↓
-  //   Perfect-Rules service groups
+  //   Service groups
   //          ↓
-  //   Perfect-Rules region groups
+  //   Region groups
   //          ↓
   //   Domestic Direct
   //          ↓

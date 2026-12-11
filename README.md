@@ -158,9 +158,9 @@ DNS 防泄漏口径（`respect-rules: true`，DNS 连接本身遵守分流规则
 - `default-nameserver` 的两个明文 IP 只用来解析 DoH 服务器自身的域名。
 - IPv6 全关，防止移动网络 IPv6 绕过分流；TUN 劫持 `any:53`（含 TCP），App 自带 DNS 也会被接管。
 
-供应链说明：远程规则集与分组图标经 jsdelivr 拉取上游仓库，已钉住审计过的上游 commit `04a2304f5581684f3362083803193b2e4a38f3d5`，不跟随上游 `main` 静默变更；规则集每 86400 秒刷新一次（内容为钉住的版本）。升级规则需手动改脚本里的 commit 并重新审计。
+供应链说明：远程规则集自托管于本仓库 `clash/rules/`（GEOSITE 类别封装），脚本不拉取任何第三方规则或图标；规则集每 86400 秒刷新一次。
 
-出处：本脚本基于 [n0de-sudo/Perfect-Rules](https://github.com/n0de-sudo/Perfect-Rules) 的 `Clash/FlClash.js` 审计修改，上游未提供 LICENSE；本版改动包括回家规则置顶、回家节点不进地区测速组、DNS 改回环监听与防泄漏口径、fake-ip 段与 TUN 段去重叠、关闭 unified-delay 与进程识别、sniffer 不覆盖目标地址、CDN 钉版本。
+来源：https://github.com/n0de-sudo/Perfect-Rules（审计修改版；本版改动包括回家规则置顶、回家节点不进地区测速组、DNS 改回环监听与防泄漏口径、fake-ip 段与 TUN 段去重叠、关闭 unified-delay 与进程识别、sniffer 不覆盖目标地址、规则集自托管）。
 
 ## English
 
@@ -288,4 +288,4 @@ curl -fsSL https://raw.githubusercontent.com/hanigege/scripts/main/docker.sh -o 
 
 File: [`clash/FlClash.js`](./clash/FlClash.js)
 
-A FlClash / Mihomo override script that generates region and service proxy groups, remote rule-set routing and Fake-IP DNS from your subscription: domestic traffic direct, foreign traffic proxied. Home LAN CIDRs are routed via your home node ahead of all private-range DIRECT rules, so the home network stays reachable over mobile data. Set `HOME_NODE` at the top of the script to your home node's exact name (auto-detection by "回家 / home" name pattern as fallback). DNS follows routing rules (`respect-rules`): domestic domains via AliDNS/DNSPod DoH direct, foreign and unknown domains via Cloudflare/Google DoH through the proxy, private/home domains via your home DNS through the home node. Based on [n0de-sudo/Perfect-Rules](https://github.com/n0de-sudo/Perfect-Rules) `Clash/FlClash.js` (no upstream LICENSE), audited and modified; remote rule sets and icons are pinned to the audited upstream commit via jsdelivr.
+A FlClash / Mihomo override script that generates region and service proxy groups, remote rule-set routing and Fake-IP DNS from your subscription: domestic traffic direct, foreign traffic proxied. Home LAN CIDRs are routed via your home node ahead of all private-range DIRECT rules, so the home network stays reachable over mobile data. Set `HOME_NODE` at the top of the script to your home node's exact name (auto-detection by "回家 / home" name pattern as fallback). DNS follows routing rules (`respect-rules`): domestic domains via AliDNS/DNSPod DoH direct, foreign and unknown domains via Cloudflare/Google DoH through the proxy, private/home domains via your home DNS through the home node. Source: https://github.com/n0de-sudo/Perfect-Rules (audited and modified; rule sets are self-hosted in this repo).
