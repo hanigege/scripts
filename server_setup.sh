@@ -111,10 +111,13 @@ setup_ssh() {
     auth_keys="$root_home/.ssh/authorized_keys"
 
     # 1) GitHub 公钥导入（校验+指纹确认，防打错用户名给陌生人开门）
-    ask "GitHub 用户名" "hanigege"; local gh_user="$REPLY"
-    if ! printf '%s' "$gh_user" | grep -Eq '^[A-Za-z0-9-]{1,39}$'; then
-        err "GitHub 用户名不合法"; return 1
-    fi
+    local gh_user=""
+    while true; do
+        ask "GitHub 用户名（必填，公钥从 github.com/<用户名>.keys 导入）"
+        gh_user="$REPLY"
+        if printf '%s' "$gh_user" | grep -Eq '^[A-Za-z0-9-]{1,39}$'; then break; fi
+        err "GitHub 用户名不合法（只能含字母、数字、连字符，1-39 位），请重新输入"
+    done
     local tmp_keys; tmp_keys="$(mktemp)" || return 1
     if ! curl -fsSL --max-time 15 -o "$tmp_keys" "https://github.com/${gh_user}.keys" || [ ! -s "$tmp_keys" ]; then
         err "下载 https://github.com/${gh_user}.keys 失败或为空，未做任何修改"
