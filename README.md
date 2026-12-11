@@ -133,6 +133,35 @@ apk add --no-cache bash curl && curl -fsSL https://raw.githubusercontent.com/han
 curl -fsSL https://raw.githubusercontent.com/hanigege/scripts/main/docker.sh -o /tmp/docker.sh && chmod +x /tmp/docker.sh && /tmp/docker.sh --check && sudo /tmp/docker.sh
 ```
 
+
+### FlClash 分流规则脚本（回家内网 + DNS 防泄漏）
+
+文件：[`clash/FlClash.js`](./clash/FlClash.js)
+
+FlClash / Mihomo 的覆写脚本：导入订阅后应用本脚本，自动生成地区分组、服务分组（AI / YouTube / Google / GitHub / Netflix / Spotify / Steam / Telegram / TikTok / Apple / Microsoft / 网络检测）、远程规则集分流与 Fake-IP DNS。国内直连、国外走代理。
+
+本版解决的问题：上游脚本把 `10.0.0.0/8` 全部直连，手机在移动网络下经回家节点也访问不了家里内网（如网关面板）。本版把回家网段规则排在所有局域网直连规则之前，内网流量走回家节点。
+
+使用方法：
+
+1. 打开 FlClash → 工具 → 进阶配置 → 脚本 → 添加 → 外部获取 → 通过 URL 导入本文件 Raw 地址：`https://raw.githubusercontent.com/hanigege/scripts/main/clash/FlClash.js`
+2. 改脚本顶部一处：`HOME_NODE` 填你回家节点的准确名称（与订阅里节点名一字不差）。留空或填错时脚本会按名称含「回家 / home」的节点自动探测，找不到就跳过回家规则，不会让配置加载失败。
+3. 按需改顶部另外三个变量：`HOME_CIDRS`（回家内网网段，默认 `10.20.20.0/24`）、`HOME_DOMAIN_SUFFIXES`（回家内网域名后缀，默认空）、`HOME_DNS`（家里 DNS 地址，默认 `10.20.20.6`，不需要内网域名解析改成 `""`）。
+4. 在订阅配置的覆写里点选本脚本，重启代理连接生效。
+
+DNS 防泄漏口径（`respect-rules: true`，DNS 连接本身遵守分流规则，不从本地运营商 DNS 裸奔）：
+
+- 国内域名（geosite:cn）：阿里 / 腾讯 DoH 直连（`#DIRECT`）。
+- 国外与未知域名：Cloudflare / Google DoH 经代理出口查询（`#RULES`），未知域名不送国内解析器。
+- 内网 / private 域名：经回家节点问家里 DNS（`HOME_DNS`），不送任何公共解析器，避免内网域名外泄；内网后缀同时加入 fake-ip-filter。
+- 节点域名（含回家 DDNS）：国内 DoH 直连解析，这是唯一送国内解析器的类别，仅限节点域名本身，否则无法建立代理连接。
+- `default-nameserver` 的两个明文 IP 只用来解析 DoH 服务器自身的域名。
+- IPv6 全关，防止移动网络 IPv6 绕过分流；TUN 劫持 `any:53`（含 TCP），App 自带 DNS 也会被接管。
+
+供应链说明：远程规则集与分组图标经 jsdelivr 拉取上游仓库，已钉住审计过的上游 commit `04a2304f5581684f3362083803193b2e4a38f3d5`，不跟随上游 `main` 静默变更；规则集每 86400 秒刷新一次（内容为钉住的版本）。升级规则需手动改脚本里的 commit 并重新审计。
+
+出处：本脚本基于 [n0de-sudo/Perfect-Rules](https://github.com/n0de-sudo/Perfect-Rules) 的 `Clash/FlClash.js` 审计修改，上游未提供 LICENSE；本版改动包括回家规则置顶、回家节点不进地区测速组、DNS 改回环监听与防泄漏口径、fake-ip 段与 TUN 段去重叠、关闭 unified-delay 与进程识别、sniffer 不覆盖目标地址、CDN 钉版本。
+
 ## English
 
 ### Alpine root SSH key manager
@@ -254,3 +283,9 @@ A Makeself self-extracting installer that contains Docker configuration files an
 ```sh
 curl -fsSL https://raw.githubusercontent.com/hanigege/scripts/main/docker.sh -o /tmp/docker.sh && chmod +x /tmp/docker.sh && /tmp/docker.sh --check && sudo /tmp/docker.sh
 ```
+
+### FlClash routing script (home LAN + DNS leak protection)
+
+File: [`clash/FlClash.js`](./clash/FlClash.js)
+
+A FlClash / Mihomo override script that generates region and service proxy groups, remote rule-set routing and Fake-IP DNS from your subscription: domestic traffic direct, foreign traffic proxied. Home LAN CIDRs are routed via your home node ahead of all private-range DIRECT rules, so the home network stays reachable over mobile data. Set `HOME_NODE` at the top of the script to your home node's exact name (auto-detection by "回家 / home" name pattern as fallback). DNS follows routing rules (`respect-rules`): domestic domains via AliDNS/DNSPod DoH direct, foreign and unknown domains via Cloudflare/Google DoH through the proxy, private/home domains via your home DNS through the home node. Based on [n0de-sudo/Perfect-Rules](https://github.com/n0de-sudo/Perfect-Rules) `Clash/FlClash.js` (no upstream LICENSE), audited and modified; remote rule sets and icons are pinned to the audited upstream commit via jsdelivr.
