@@ -39,7 +39,6 @@ setup_config() {
         cp -a /etc/docker/daemon.json "$_bak"
         step "原 daemon.json 已备份到 $_bak"
     fi
-    step "注意: daemon.json 将 data-root 设为 /data/docker，原有容器/镜像在其它目录时重启后将看不到，请确认已迁移或备份"
     cp -f daemon.json /etc/docker/daemon.json
 
     case "$_system_type" in

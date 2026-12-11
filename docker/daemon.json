@@ -1,6 +1,5 @@
 {
     "init": true,
-    "data-root": "/data/docker",
     "live-restore": true,
     "log-driver": "json-file",
     "log-level": "info",

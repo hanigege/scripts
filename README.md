@@ -127,7 +127,7 @@ apk add --no-cache bash curl && curl -fsSL https://raw.githubusercontent.com/han
 
 文件：[`docker.sh`](./docker.sh)
 
-这是一个 Makeself 自解压安装包，包内文件以明文放在 [`docker/`](./docker/) 目录（`install.sh`、`lib.sh`、`daemon.json`，以及官方 Docker 安装脚本快照 `get-docker.sh`），可先审阅源码再运行。可先用 `--info`、`--list`、`--check` 查看和校验，再以 root 执行安装。`docker.sh` 的 SHA256：`9b753211c5e7135a1e8caab1d6f346b34a7ab17e6a73cd7498e67026013bac25`，下载后可用 `sha256sum docker.sh` 核对。
+这是一个 Makeself 自解压安装包，包内文件以明文放在 [`docker/`](./docker/) 目录（`install.sh`、`lib.sh`、`daemon.json`，以及官方 Docker 安装脚本快照 `get-docker.sh`），可先审阅源码再运行。可先用 `--info`、`--list`、`--check` 查看和校验，再以 root 执行安装。`docker.sh` 的 SHA256：`41277a4ac9e7293e44021e85a3fae884f51772c30cd23afbc09e7b27008fc7a1`，下载后可用 `sha256sum docker.sh` 核对。
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/hanigege/scripts/main/docker.sh -o /tmp/docker.sh && chmod +x /tmp/docker.sh && /tmp/docker.sh --check && sudo /tmp/docker.sh
@@ -259,7 +259,7 @@ apk add --no-cache bash curl && curl -fsSL https://raw.githubusercontent.com/han
 
 File: [`docker.sh`](./docker.sh)
 
-A Makeself self-extracting installer; its contents are available in plain text under [`docker/`](./docker/) (`install.sh`, `lib.sh`, `daemon.json`, and a snapshot of the official Docker install script as `get-docker.sh`) for review before running. Inspect it with `--info`, list bundled files with `--list`, and verify it with `--check`, then run it as root. SHA256 of `docker.sh`: `9b753211c5e7135a1e8caab1d6f346b34a7ab17e6a73cd7498e67026013bac25`.
+A Makeself self-extracting installer; its contents are available in plain text under [`docker/`](./docker/) (`install.sh`, `lib.sh`, `daemon.json`, and a snapshot of the official Docker install script as `get-docker.sh`) for review before running. Inspect it with `--info`, list bundled files with `--list`, and verify it with `--check`, then run it as root. SHA256 of `docker.sh`: `41277a4ac9e7293e44021e85a3fae884f51772c30cd23afbc09e7b27008fc7a1`.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/hanigege/scripts/main/docker.sh -o /tmp/docker.sh && chmod +x /tmp/docker.sh && /tmp/docker.sh --check && sudo /tmp/docker.sh
