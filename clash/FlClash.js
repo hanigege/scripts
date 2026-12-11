@@ -11,6 +11,9 @@ const main = (config) => {
 
   const HOME_NODE = "改成你的回家节点名";
 
+  // 目标节点服务器地址（域名或 IP），填了才启用，留空跳过。
+  const HOME_SERVER = "";
+
   // 目标网段（可多个）。
   const HOME_CIDRS = [
     "10.20.20.0/24"
@@ -29,9 +32,17 @@ const main = (config) => {
   let homeNode = null;
   if (HOME_NODE && _allProxyNames.indexOf(HOME_NODE) !== -1) {
     homeNode = HOME_NODE;
-  } else {
+  }
+  if (!homeNode) {
     const _hit = _allProxyNames.filter((n) => /回家|home/i.test(String(n)));
     if (_hit.length === 1) homeNode = _hit[0];
+  }
+  if (!homeNode && HOME_SERVER) {
+    const _srv = _allProxies.filter((p) => p && p.name && String(p.server || "") === HOME_SERVER);
+    if (_srv.length === 1) homeNode = _srv[0].name;
+  }
+  if (!homeNode && _allProxyNames.length === 1) {
+    homeNode = _allProxyNames[0];
   }
   const homeRules = [];
   if (homeNode) {
