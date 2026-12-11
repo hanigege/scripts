@@ -3,34 +3,27 @@ const main = (config) => {
   // ================================================================
   // FlClash / Mihomo 分流脚本（hanigege/scripts 版）
   //
-  // 来源：https://github.com/n0de-sudo/Perfect-Rules（审计修改版）
-  // 本版改动：回家内网规则置顶、DNS 防泄漏口径、安全设置修正，
-  // 规则集自托管于本仓库。详见仓库 README。
+  // 来源：https://github.com/n0de-sudo/Perfect-Rules
   //
-  // ★★★ 使用前只改下面这一处 ★★★
-  // HOME_NODE 填你回家节点的准确名称（与订阅里节点名一字不差）。
-  // 留空或填错时脚本会自动按名称含「回家 / home」的节点探测；
-  // 仍找不到则跳过回家规则，不会让整份配置加载失败。
+  // 使用前改下面变量：HOME_NODE 填节点准确名称。
+  // 留空或填错时按名称自动探测，找不到则跳过相关规则。
   // ================================================================
 
   const HOME_NODE = "改成你的回家节点名";
 
-  // 回家内网网段（可多个），这些网段的流量走回家节点，
-  // 排在所有局域网直连规则之前，不会被 10.0.0.0/8 直连截胡。
+  // 目标网段（可多个）。
   const HOME_CIDRS = [
     "10.20.20.0/24"
   ];
 
-  // 回家内网域名后缀（可多个，如 "home.example.com"）。
-  // 填了的后缀走回家节点，且不进 fake-ip、不送公共 DNS 解析。
+  // 目标域名后缀（可多个）。
   const HOME_DOMAIN_SUFFIXES = [
   ];
 
-  // 回家内网 DNS 服务器（经回家节点查询，解析内网域名）。
-  // 不需要内网域名解析就改成 "" 关闭。
+  // DNS 服务器地址，不需要改成 ""。
   const HOME_DNS = "10.20.20.6";
 
-  // ---- 解析回家节点（须在生成 DNS / 规则之前完成）----
+  // ---- 解析目标节点 ----
   const _allProxies = Array.isArray(config["proxies"]) ? config["proxies"] : [];
   const _allProxyNames = _allProxies.filter((p) => p && p.name).map((p) => p.name);
   let homeNode = null;
@@ -116,8 +109,7 @@ const main = (config) => {
 
     "enable": true,
 
-    // DNS 连接本身遵守分流规则：国外 DoH 经代理、国内 DoH 直连，
-    // 不从本地运营商 DNS 裸奔出去。
+    // DNS 连接遵守分流规则。
     "respect-rules": true,
 
     "listen": "127.0.0.1:53",
@@ -161,8 +153,7 @@ const main = (config) => {
       "119.29.29.29"
     ],
 
-    // 默认解析（未命中 nameserver-policy 的域名）：国外 DoH 经代理，
-    // 未知域名不送国内解析器，避免泄漏。
+    // 默认解析。
     "nameserver": [
       "https://cloudflare-dns.com/dns-query#RULES",
       "https://dns.google/dns-query#RULES"
@@ -182,8 +173,7 @@ const main = (config) => {
 
     },
 
-    // 节点域名（含回家 DDNS）必须直连解析，否则鸡生蛋；
-    // 这是唯一送国内解析器的域名类别，仅限节点域名本身。
+    // 节点域名解析。
     "proxy-server-nameserver": [
       "https://dns.alidns.com/dns-query#DIRECT",
       "https://doh.pub/dns-query#DIRECT"
@@ -227,9 +217,7 @@ const main = (config) => {
 
   };
 
-  // 内网 / private 域名：经回家节点问家里 DNS，不送任何公共解析器，
-  // 避免内网域名外泄。没找到回家节点或 HOME_DNS 为空时不加此策略，
-  // 这类域名会落到默认国外 DoH（经代理，加密但解析不到内网地址）。
+  // private 域名解析策略。
   if (homeNode && HOME_DNS) {
     const _homeDns = [HOME_DNS + "#" + homeNode];
     config["dns"]["nameserver-policy"]["geosite:private"] = _homeDns;
@@ -1125,6 +1113,7 @@ const main = (config) => {
       return;
     }
 
+    // 目标节点不进地区测速组
     if (homeNode && proxy.name === homeNode) {
       return;
     }
@@ -1385,7 +1374,7 @@ const main = (config) => {
   config["rules"] = homeRules.concat([
 
     // --------------------------------------------------------------
-    // Private / LAN（回家网段已在 homeRules 中排在最前）
+    // Private / LAN
     // --------------------------------------------------------------
 
     "DOMAIN-SUFFIX,lan,DIRECT",
