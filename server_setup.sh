@@ -329,7 +329,8 @@ setup_nvim() {
                 "https://github.com/JohnnyMorganz/StyLua/releases/latest/download/stylua-linux-${sarch}.zip" \
                 && (command -v unzip >/dev/null || pkg_install unzip) \
                 && unzip -oq "$stmp/stylua.zip" -d "$stmp" \
-                && install -m 755 "$stmp/stylua" /usr/local/bin/stylua; then
+                && { install -m 755 "$stmp/stylua" /usr/local/bin/stylua 2>/dev/null \
+                     || { mkdir -p "$TARGET_HOME/.local/bin" && install -m 755 "$stmp/stylua" "$TARGET_HOME/.local/bin/stylua"; }; }; then
                 say "stylua 已安装"
             else
                 warn "stylua 安装失败，lua 文件格式化将不可用，其余不受影响"
