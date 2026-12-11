@@ -134,6 +134,12 @@ curl -fsSL https://raw.githubusercontent.com/hanigege/scripts/main/docker.sh -o 
 ```
 
 
+### FlClash 脚本
+
+文件：[`clash/FlClash.js`](./clash/FlClash.js)
+
+使用方法：FlClash → 工具 → 进阶配置 → 脚本 → 添加 → 外部获取，导入 `https://raw.githubusercontent.com/hanigege/scripts/main/clash/FlClash.js`；在订阅覆写里点选本脚本，重启连接生效。
+
 ## English
 
 ### Alpine root SSH key manager
