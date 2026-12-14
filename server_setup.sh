@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 新机器初始化：SSH 公钥+端口+加固 / tmux / Neovim
+# 新机器初始化：SSH 公钥+端口+加固 / tmux / Neovim / 中文语言环境
 # 交互菜单：一键全部，或分别安装。支持 Debian/Ubuntu、Alpine（RHEL 系尽力）。
 # 用法：bash server_setup.sh    （SSH 模块需要 root；tmux/nvim 配置写到目标用户家目录）
 
@@ -511,6 +511,46 @@ LUAEOF
     say "Neovim 配置完成：;t 文件树，;f/F3 格式化，;w 保存，;q 退出"
 }
 
+# ---------- 中文语言环境 ----------
+# 终端带 zh_CN.UTF-8 登录时，若系统没生成该 locale，中文文件名会显示成八进制乱码。
+setup_locale() {
+    say "配置中文语言环境（zh_CN.UTF-8）..."
+    case "$PKG" in
+        apt)
+            pkg_install locales || { warn "locales 安装失败，跳过语言环境配置"; return 1; }
+            # 启用 zh_CN.UTF-8 与 en_US.UTF-8（已启用的 sed 无副作用）
+            sed -i 's/^# *\(zh_CN.UTF-8 UTF-8\)/\1/; s/^# *\(en_US.UTF-8 UTF-8\)/\1/' /etc/locale.gen
+            locale-gen zh_CN.UTF-8 en_US.UTF-8 >/dev/null 2>&1 || locale-gen >/dev/null 2>&1
+            if command -v update-locale >/dev/null 2>&1; then
+                update-locale LANG=zh_CN.UTF-8
+            else
+                printf 'LANG=zh_CN.UTF-8\n' > /etc/default/locale
+            fi
+            ;;
+        dnf)
+            pkg_install glibc-langpack-zh || { warn "中文语言包安装失败，跳过"; return 1; }
+            if command -v localectl >/dev/null 2>&1; then
+                localectl set-locale LANG=zh_CN.UTF-8 2>/dev/null \
+                    || printf 'LANG=zh_CN.UTF-8\n' > /etc/locale.conf
+            else
+                printf 'LANG=zh_CN.UTF-8\n' > /etc/locale.conf
+            fi
+            ;;
+        apk)
+            # Alpine 是 musl，默认 UTF-8 且无 locale-gen，中文文件名可直接显示
+            say "Alpine（musl）默认 UTF-8，无需生成 locale"
+            return 0
+            ;;
+        *)
+            warn "不支持的系统（$OS_ID），请手动配置 zh_CN.UTF-8"
+            return 1
+            ;;
+    esac
+    # 当前会话立即生效（新登录由系统默认语言环境接管）
+    export LANG=zh_CN.UTF-8
+    say "中文语言环境完成：系统默认 LANG=zh_CN.UTF-8，重新登录后中文文件名正常显示"
+}
+
 # ---------- 菜单 ----------
 detect_os
 say "新机器初始化（系统: $OS_ID，目标用户: $TARGET_USER）"
@@ -518,18 +558,20 @@ while true; do
     cat <<'MENU'
 
 请选择：
-  1) 一键全部（SSH + tmux + Neovim）
+  1) 一键全部（SSH + tmux + Neovim + 中文语言环境）
   2) SSH：GitHub 公钥导入 + 改端口 + 安全加固
   3) tmux 安装与配置
   4) Neovim 安装与配置
+  5) 中文语言环境（zh_CN.UTF-8，防中文文件名乱码）
   0) 退出
 MENU
     read -r -p "输入选项: " choice || break
     case "$choice" in
-        1) setup_ssh; setup_tmux; setup_nvim ;;
+        1) setup_ssh; setup_tmux; setup_nvim; setup_locale ;;
         2) setup_ssh ;;
         3) setup_tmux ;;
         4) setup_nvim ;;
+        5) setup_locale ;;
         0) break ;;
         *) warn "无效选项" ;;
     esac
