@@ -1,16 +1,45 @@
 #!/bin/sh
-# FreeBSD PF firewall manager.
-# Manage TCP/UDP allowed ports and a persistent PF blacklist.
+# FreeBSD PF 防火墙交互式管理脚本（日常使用版）
+#
+# 设计要点：
+# - 查看类操作只读，不改任何规则；只有变更类操作才 apply。
+# - 规则放在 anchor "pf_manager" 里（/etc/pf_manager.conf），主 /etc/pf.conf
+#   只插入一小段带标记的 anchor 引用，不冲掉机器上原有的 NAT/rdr、
+#   fail2ban anchor、jail 等规则。注意：主 pf.conf 里排在 anchor 引用之前
+#   且带 quick 的 pass 规则仍可能绕过黑名单，接管时脚本会提醒检查顺序。
+# - 可能锁死自己的变更（首次接管、关闭端口、重置）带定时自动回滚：
+#   apply 后 120 秒内必须在本会话确认保留，否则自动恢复变更前配置。
+#   开放端口、封/解封 IP 不会锁死自己，不走回滚确认，日常用不啰嗦。
+# - SSH 监听端口每次生成规则时强制并入放行（不带 overload），
+#   sshd 换端口也不会把自己关在门外；SSH 端口不能用本脚本关闭。
+# - overload 只进黑名单、不 flush 已有连接，同出口 NAT/CGNAT 后面的人
+#   不会因为一个人触发限速就被集体踢下线。
+#
+# 状态文件 /etc/pf_ports.list，每行：协议 端口或端口段 [来源IP/CIDR]
+#   例：tcp 443
+#       udp 20000-20100
+#       tcp 8443 203.0.113.0/24
+# 黑名单文件 /etc/pf_blacklist.txt（anchor 内 table <blacklist> 的持久化副本）
+#
+# 未在真 FreeBSD 机器上验证过（PF 语法按官方 pf.conf(5) 写法静态核对）。
 
 set -u
 
 STATE_FILE="/etc/pf_ports.list"
 BLACKLIST_FILE="/etc/pf_blacklist.txt"
 PF_CONF="/etc/pf.conf"
-PF_CONF_TMP="/etc/pf.conf.tmp.$$"
-CRON_PATTERN='pfctl -t blacklist -T expire 86400'
-CRON_LINE='0 3 * * * /sbin/pfctl -t blacklist -T expire 86400 >/dev/null 2>&1 && /sbin/pfctl -t blacklist -T show > /etc/pf_blacklist.txt.tmp && mv /etc/pf_blacklist.txt.tmp /etc/pf_blacklist.txt'
+ANCHOR_NAME="pf_manager"
+ANCHOR_FILE="/etc/pf_manager.conf"
+ANCHOR_TMP="/etc/pf_manager.conf.tmp.$$"
+MARK_BEGIN="# >>> pf_manager managed anchor >>>"
+MARK_END="# <<< pf_manager managed anchor <<<"
+ROLLBACK_SECONDS=120
+ROLLBACK_PID_FILE="/var/run/pf_manager.rollback.pid"
+ROLLBACK_FLAG="/var/run/pf_manager.rollback.done"
+CRON_PATTERN='pf_manager-blacklist-sync'
+CRON_LINE="*/10 * * * * /sbin/pfctl -a $ANCHOR_NAME -t blacklist -T expire 86400 >/dev/null 2>&1; /sbin/pfctl -a $ANCHOR_NAME -t blacklist -T show > /etc/pf_blacklist.txt.tmp && mv /etc/pf_blacklist.txt.tmp /etc/pf_blacklist.txt # pf_manager-blacklist-sync"
 RED="$(printf '\033[31m')"
+GREEN="$(printf '\033[32m')"
 RESET="$(printf '\033[0m')"
 
 if [ "$(id -u)" != "0" ]; then
@@ -19,15 +48,31 @@ if [ "$(id -u)" != "0" ]; then
 fi
 
 cleanup() {
-    rm -f "$PF_CONF_TMP" "${STATE_FILE}.candidate.$$"
+    rm -f "$ANCHOR_TMP" "${STATE_FILE}.candidate.$$"
 }
 trap cleanup EXIT INT TERM
+
+# ---------- 基础校验 ----------
 
 is_port() {
     case "$1" in
         ''|*[!0-9]*) return 1 ;;
     esac
     [ "$1" -ge 1 ] && [ "$1" -le 65535 ]
+}
+
+# 端口或端口段，如 443 或 8000-8010
+is_port_spec() {
+    case "$1" in
+        *-*)
+            lo="${1%%-*}"
+            hi="${1#*-}"
+            is_port "$lo" && is_port "$hi" && [ "$lo" -lt "$hi" ]
+            ;;
+        *)
+            is_port "$1"
+            ;;
+    esac
 }
 
 # 严格校验 IP/CIDR（拒绝 /0；IPv6 不支持内嵌 IPv4 写法）
@@ -77,27 +122,58 @@ is_ip_or_cidr() {
     esac
 }
 
-# 目标是否覆盖当前 SSH 来源 IP（$SSH_CONNECTION 第一字段）
+# 目标是否覆盖当前 SSH 来源 IP（IPv6 先展开成 8 组再比，压缩/展开写法都认）
 covers_ssh_source() {
     src="$(printf '%s' "${SSH_CONNECTION:-}" | awk '{print $1}')"
     [ -n "$src" ] || return 1
     target="$1"
     addr="${target%%/*}"
-    [ "$addr" = "$src" ] && return 0
+    prefix=""
     case "$target" in
-        */*) ;;
-        *) return 1 ;;
+        */*) prefix="${target#*/}" ;;
     esac
-    prefix="${target#*/}"
     case "$addr" in
         *:*)
-            case "$src" in
-                *:*) [ "$prefix" -lt 128 ] && return 0 ;;
-            esac
-            return 1
+            case "$src" in *:*) ;; *) return 1 ;; esac
+            [ -n "$prefix" ] || prefix=128
+            # 手工十六进制转换+移位比较，不依赖 gawk 的 strtonum/and 扩展
+            awk -v net="$addr" -v ip="$src" -v p="$prefix" '
+                function hexval(s,   v, i, c) {
+                    v = 0
+                    for (i = 1; i <= length(s); i++) {
+                        c = substr(s, i, 1)
+                        v = v * 16 + (index("0123456789abcdef", tolower(c)) - 1)
+                    }
+                    return v
+                }
+                function expand(s, out,   n, parts, i, zeros, idx) {
+                    n = split(s, parts, ":")
+                    zeros = 8
+                    for (i = 1; i <= n; i++) if (parts[i] != "") zeros--
+                    idx = 1
+                    for (i = 1; i <= n; i++) {
+                        if (parts[i] == "") {
+                            while (zeros-- > 0) out[idx++] = 0
+                        } else {
+                            out[idx++] = hexval(parts[i])
+                        }
+                    }
+                    return idx - 1
+                }
+                BEGIN {
+                    if (expand(net, a) != 8 || expand(ip, b) != 8) exit 1
+                    full = int(p / 16); rem = p % 16
+                    for (i = 1; i <= full; i++) if (a[i] != b[i]) exit 1
+                    if (rem > 0) {
+                        shift = 2 ^ (16 - rem)
+                        if (int(a[full + 1] / shift) != int(b[full + 1] / shift)) exit 1
+                    }
+                    exit 0
+                }'
             ;;
         *)
             case "$src" in *:*) return 1 ;; esac
+            [ -n "$prefix" ] || prefix=32
             awk -v net="$addr" -v ip="$src" -v p="$prefix" '
                 function toint(s,   a) { split(s, a, "."); return a[1]*16777216 + a[2]*65536 + a[3]*256 + a[4] }
                 BEGIN {
@@ -118,9 +194,7 @@ confirm() {
     esac
 }
 
-cron_expire_installed() {
-    crontab -l 2>/dev/null | grep -q "$CRON_PATTERN"
-}
+# ---------- 环境探测（只读） ----------
 
 # SSH 端口以实际监听为准，配置文件（含 drop-in）只作兜底
 get_ssh_ports() {
@@ -146,21 +220,42 @@ get_ssh_ports() {
     printf '%s' "$ports"
 }
 
+pf_is_enabled() {
+    pfctl -si 2>/dev/null | head -n 1 | grep -qi 'Status: Enabled'
+}
+
+is_managed() {
+    [ -f "$PF_CONF" ] && grep -qF "$MARK_BEGIN" "$PF_CONF"
+}
+
+cron_installed() {
+    crontab -l 2>/dev/null | grep -q "$CRON_PATTERN"
+}
+
 ensure_base_files() {
-    [ -f "$STATE_FILE" ] || : > "$STATE_FILE" || { echo "错误：无法创建 $STATE_FILE。"; exit 1; }
-    [ -f "$BLACKLIST_FILE" ] || : > "$BLACKLIST_FILE" || { echo "错误：无法创建 $BLACKLIST_FILE。"; exit 1; }
+    [ -f "$STATE_FILE" ] || : > "$STATE_FILE" || { echo "错误：无法创建 $STATE_FILE。"; return 1; }
+    [ -f "$BLACKLIST_FILE" ] || : > "$BLACKLIST_FILE" || { echo "错误：无法创建 $BLACKLIST_FILE。"; return 1; }
     chmod 600 "$STATE_FILE" "$BLACKLIST_FILE" 2>/dev/null || true
 }
 
-# 规范化指定状态文件（临时文件+mv，失败不截断原文件）
+# ---------- 状态文件 ----------
+
+# 规范化状态文件：协议 端口/段 [来源]，临时文件+mv，失败不截断原文件
 normalize_state_file() {
     file="${1:-$STATE_FILE}"
     tmp="${file}.tmp.$$"
     if ! awk '
-        $1 ~ /^(tcp|udp)$/ && $2 ~ /^[0-9]+$/ && $2 >= 1 && $2 <= 65535 {
-            print $1, $2
+        $1 ~ /^(tcp|udp)$/ && NF <= 3 {
+            spec = $2
+            if (spec ~ /^[0-9]+$/) {
+                if (spec < 1 || spec > 65535) next
+            } else if (spec ~ /^[0-9]+-[0-9]+$/) {
+                split(spec, r, "-")
+                if (r[1] < 1 || r[2] > 65535 || r[1] >= r[2]) next
+            } else next
+            print $1, spec, $3
         }
-    ' "$file" | sort -u > "$tmp"; then
+    ' "$file" | sed 's/[[:space:]]*$//' | sort -u > "$tmp"; then
         rm -f "$tmp"
         echo "错误：规范化状态文件 $file 失败。"
         return 1
@@ -173,10 +268,10 @@ normalize_state_file() {
     chmod 600 "$file" 2>/dev/null || true
 }
 
-# 黑名单同步落盘：先写临时文件，成功才 mv，pfctl 失败不截断原文件
+# 黑名单内核表同步落盘（变更后调用；查看时不写文件）
 sync_blacklist() {
     tmp="${BLACKLIST_FILE}.tmp.$$"
-    if ! pfctl -t blacklist -T show > "$tmp" 2>/dev/null; then
+    if ! pfctl -a "$ANCHOR_NAME" -t blacklist -T show > "$tmp" 2>/dev/null; then
         rm -f "$tmp"
         echo "错误：读取 PF 黑名单失败，$BLACKLIST_FILE 未改动。"
         return 1
@@ -189,157 +284,314 @@ sync_blacklist() {
     chmod 600 "$BLACKLIST_FILE" 2>/dev/null || true
 }
 
-init_env() {
-    if ! grep -q '^pf_enable="YES"' /etc/rc.conf 2>/dev/null; then
-        sysrc pf_enable="YES" >/dev/null || echo "警告：sysrc pf_enable 设置失败，开机可能不启用 PF。"
-    fi
+# ---------- 规则生成与 apply ----------
 
-    ensure_base_files
-
-    if [ ! -s "$STATE_FILE" ]; then
-        init_zero
-    else
-        # 启动自动 apply 前先备份 pf.conf（apply_rules 内完成）
-        normalize_state_file "$STATE_FILE" && apply_rules "$STATE_FILE" || \
-            echo "错误：启动时应用现有规则失败，请检查 $PF_CONF 与备份文件。"
-    fi
-
-    service pf onestatus >/dev/null 2>&1 || service pf start >/dev/null 2>&1 || {
-        kldload pf >/dev/null 2>&1 || true
-        service pf start >/dev/null 2>&1 || echo "错误：PF 服务启动失败，请手动检查 service pf start。"
-    }
-}
-
-init_zero() {
-    candidate="${STATE_FILE}.candidate.$$"
-    active_ports="$(get_ssh_ports)"
-
-    : > "$candidate" || { echo "错误：无法写入临时状态文件。"; return 1; }
-    for port in $active_ports; do
-        echo "tcp $port" >> "$candidate"
-    done
-
-    if apply_rules "$candidate"; then
-        echo "已重置端口列表。当前保留 SSH TCP 端口：$(printf '%s' "$active_ports" | tr '\n' ' ')"
-    else
-        echo "错误：重置端口列表失败，状态文件未改动。"
-        return 1
-    fi
-}
-
-# $1 = 状态文件（候选或正式），SSH 端口规则不带 overload 黑名单
-write_rules() {
+# 生成 anchor 规则到 $ANCHOR_TMP。$1 = 状态文件
+# SSH 监听端口强制并入（不带 overload）；状态文件里与 SSH 同端口的 tcp 行去重
+write_anchor_rules() {
     state_file="$1"
     ssh_ports="$(get_ssh_ports)"
-    cat > "$PF_CONF_TMP" <<EOF
-set skip on lo0
-set block-policy drop
-
-table <blacklist> persist file "$BLACKLIST_FILE"
-
-scrub in all fragment reassemble
-
-block in quick from <blacklist> to any
-block in all
-
-pass out all keep state
-pass in quick inet proto icmp all icmp-type { echoreq, unreach, timex } keep state
-pass in quick inet6 proto icmp6 all icmp6-type { 2, 128, 133, 134, 135, 136, 137 } keep state
-EOF
-    [ $? -eq 0 ] || return 1
-
-    while read -r proto port; do
-        [ -n "$proto" ] || continue
-        [ -n "$port" ] || continue
-
-        is_ssh=false
+    {
+        echo "# 由 pf_manager.sh 生成，请勿手改（改端口请用脚本菜单）"
+        echo "table <blacklist> persist file \"$BLACKLIST_FILE\""
+        echo "pass in quick on lo0 all"
+        echo "block in log quick from <blacklist> to any"
+        echo "block in log all"
+        echo "pass out all keep state"
+        echo "pass in quick inet proto icmp all icmp-type { echoreq, unreach, timex } keep state"
+        echo "pass in quick inet6 proto icmp6 all icmp6-type { 1, 2, 3, 4, 128, 133, 134, 135, 136, 137 } keep state"
         for sp in $ssh_ports; do
-            [ "$port" = "$sp" ] && [ "$proto" = "tcp" ] && is_ssh=true
+            echo "# SSH 端口（自动保留，不带 overload 防误封自己）"
+            echo "pass in quick proto tcp from any to any port $sp flags S/SA keep state (max-src-conn 80)"
         done
+    } > "$ANCHOR_TMP" || return 1
 
+    while read -r proto spec src; do
+        [ -n "$proto" ] || continue
+        [ -n "$spec" ] || continue
+        # 与 SSH 同端口的 tcp 行已由上面强制并入，跳过避免重复
+        skip=false
+        if [ "$proto" = "tcp" ]; then
+            for sp in $ssh_ports; do
+                [ "$spec" = "$sp" ] && skip=true
+            done
+        fi
+        [ "$skip" = true ] && continue
+
+        pf_port="$(printf '%s' "$spec" | tr '-' ':')"
+        from="any"
+        [ -n "${src:-}" ] && from="$src"
         case "$proto" in
             tcp)
-                if [ "$is_ssh" = true ]; then
-                    # SSH 端口不带 overload，避免误封自己；仅限并发连接数
-                    echo "pass in quick proto tcp from any to any port $port flags S/SA keep state (max-src-conn 80)" >> "$PF_CONF_TMP" || return 1
-                else
-                    echo "pass in quick proto tcp from any to any port $port flags S/SA keep state (max-src-conn 80, max-src-conn-rate 30/10, overload <blacklist> flush global)" >> "$PF_CONF_TMP" || return 1
-                fi
+                # overload 只进黑名单、不 flush：已有连接（包括同出口他人的 SSH）不断
+                echo "pass in quick proto tcp from $from to any port $pf_port flags S/SA keep state (max-src-conn 80, max-src-conn-rate 30/10, overload <blacklist>)" >> "$ANCHOR_TMP" || return 1
                 ;;
             udp)
-                echo "pass in quick proto udp from any to any port $port keep state (max-src-states 80)" >> "$PF_CONF_TMP" || return 1
+                echo "pass in quick proto udp from $from to any port $pf_port keep state (max-src-states 80)" >> "$ANCHOR_TMP" || return 1
                 ;;
         esac
     done < "$state_file"
 }
 
-# $1 = 候选状态文件；apply 成功后才落正式状态文件
+# 备份文件只留最近 10 份
+prune_backups() {
+    ls -t "${PF_CONF}".bak-* "${ANCHOR_FILE}".bak-* 2>/dev/null | tail -n +11 | while read -r f; do
+        rm -f "$f"
+    done
+}
+
+backup_file() {
+    # $1 = 文件；输出备份路径（文件不存在则输出空）
+    [ -f "$1" ] || { printf ''; return 0; }
+    bak="$1.bak-$(date +%Y%m%d%H%M%S)"
+    cp "$1" "$bak" || return 1
+    printf '%s' "$bak"
+}
+
+# 首次接管：往 /etc/pf.conf 插入 anchor 引用（不动原有规则），设开机启用
+takeover() {
+    ensure_base_files || return 1
+    if ! grep -q '^pf_enable="YES"' /etc/rc.conf 2>/dev/null; then
+        sysrc pf_enable="YES" >/dev/null || echo "警告：sysrc pf_enable 设置失败，开机可能不启用 PF。"
+    fi
+    if [ ! -f "$PF_CONF" ]; then
+        cat > "$PF_CONF" <<EOF
+set skip on lo0
+set block-policy drop
+scrub in all fragment reassemble
+$MARK_BEGIN
+anchor "$ANCHOR_NAME"
+load anchor "$ANCHOR_NAME" from "$ANCHOR_FILE"
+$MARK_END
+EOF
+        echo "已创建 $PF_CONF（默认入站全拦 + 本脚本 anchor）。"
+    else
+        bak="$(backup_file "$PF_CONF")" || { echo "错误：备份 $PF_CONF 失败，已中止。"; return 1; }
+        echo "已备份 $PF_CONF 到 $bak"
+        cat >> "$PF_CONF" <<EOF
+$MARK_BEGIN
+anchor "$ANCHOR_NAME"
+load anchor "$ANCHOR_NAME" from "$ANCHOR_FILE"
+$MARK_END
+EOF
+        echo "已在 $PF_CONF 末尾插入 anchor 引用，原有规则未改动。"
+        echo "提醒：若原有规则里有排在 anchor 之前、带 quick 的 pass，"
+        echo "      它可能绕过本脚本的黑名单和默认拦截，请检查 $PF_CONF 顺序。"
+    fi
+    prune_backups
+}
+
+# 定时自动回滚：$1 = pf.conf 备份（可空），$2 = anchor 备份（可空）
+# 后台睡 ROLLBACK_SECONDS 秒后恢复备份并重载；确认保留时杀掉它
+arm_rollback() {
+    rm -f "$ROLLBACK_FLAG"
+    (
+        sleep "$ROLLBACK_SECONDS"
+        [ -n "$1" ] && cp "$1" "$PF_CONF"
+        if [ -n "$2" ]; then
+            cp "$2" "$ANCHOR_FILE"
+        else
+            rm -f "$ANCHOR_FILE"
+        fi
+        pfctl -f "$PF_CONF" >/dev/null 2>&1
+        touch "$ROLLBACK_FLAG"
+    ) >/dev/null 2>&1 &
+    echo $! > "$ROLLBACK_PID_FILE"
+}
+
+disarm_rollback() {
+    if [ -f "$ROLLBACK_PID_FILE" ]; then
+        kill "$(cat "$ROLLBACK_PID_FILE")" 2>/dev/null
+        rm -f "$ROLLBACK_PID_FILE"
+    fi
+}
+
+# apply 候选状态文件。$1 = 候选文件，$2 = 是否需要回滚确认（yes/no）
 apply_rules() {
     candidate="${1:-$STATE_FILE}"
+    need_confirm="${2:-no}"
+    ensure_base_files || return 1
     normalize_state_file "$candidate" || return 1
-    write_rules "$candidate" || { echo "错误：生成 PF 规则失败，未改动 $PF_CONF。"; return 1; }
+    write_anchor_rules "$candidate" || { echo "错误：生成 PF 规则失败，未改动任何配置。"; return 1; }
 
-    if ! pfctl -nf "$PF_CONF_TMP"; then
-        echo "规则语法检查失败，未覆盖当前 $PF_CONF，状态文件未改动。"
+    # 先语法检查 anchor 规则（-a 指定 anchor 上下文，-n 只检查不加载）
+    if ! pfctl -a "$ANCHOR_NAME" -nf "$ANCHOR_TMP"; then
+        echo "规则语法检查失败，未改动任何配置，状态文件未改动。"
         return 1
     fi
 
-    # 覆盖 pf.conf 前备份（带时间戳）
-    backup=""
-    if [ -f "$PF_CONF" ]; then
-        backup="${PF_CONF}.bak-$(date +%Y%m%d%H%M%S)"
-        if ! cp "$PF_CONF" "$backup"; then
-            echo "错误：备份 $PF_CONF 失败，已中止，未改动任何规则。"
+    first_takeover=no
+    if ! is_managed; then
+        echo ""
+        echo "这是首次使用：脚本将接管 PF（规则放进 anchor，不冲掉原有规则）。"
+        echo "默认策略变为入站全拦，只放行 SSH 和你开放的端口。"
+        confirm "确认接管吗？" || { echo "已取消，未改动任何配置。"; return 1; }
+        first_takeover=yes
+        need_confirm=yes
+    fi
+
+    pf_bak="$(backup_file "$PF_CONF")" || { echo "错误：备份 $PF_CONF 失败，已中止。"; return 1; }
+    anchor_bak="$(backup_file "$ANCHOR_FILE")" || { echo "错误：备份 $ANCHOR_FILE 失败，已中止。"; return 1; }
+    [ -n "$pf_bak" ] && echo "已备份 $PF_CONF 到 $pf_bak"
+    [ -n "$anchor_bak" ] && echo "已备份 $ANCHOR_FILE 到 $anchor_bak"
+
+    if [ "$first_takeover" = yes ]; then
+        takeover || return 1
+        # 接管后主配置语法也要过检，不过检就恢复
+        if ! pfctl -nf "$PF_CONF"; then
+            echo "错误：接管后 $PF_CONF 语法检查失败，正在恢复备份。"
+            [ -n "$pf_bak" ] && cp "$pf_bak" "$PF_CONF"
             return 1
         fi
-        echo "已备份 $PF_CONF 到 $backup，恢复命令：cp $backup $PF_CONF && pfctl -f $PF_CONF"
     fi
 
-    if ! cp "$PF_CONF_TMP" "${PF_CONF}.tmp.$$" || ! mv "${PF_CONF}.tmp.$$" "$PF_CONF"; then
-        rm -f "${PF_CONF}.tmp.$$"
-        echo "错误：写入 $PF_CONF 失败，状态文件未改动。"
+    if ! cp "$ANCHOR_TMP" "${ANCHOR_FILE}.tmp.$$" || ! mv "${ANCHOR_FILE}.tmp.$$" "$ANCHOR_FILE"; then
+        rm -f "${ANCHOR_FILE}.tmp.$$"
+        echo "错误：写入 $ANCHOR_FILE 失败，状态文件未改动。"
         return 1
     fi
+
+    # 需要回滚确认的变更：先挂回滚再加载，确认保留才拆掉
+    if [ "$need_confirm" = yes ]; then
+        arm_rollback "$pf_bak" "$anchor_bak"
+    fi
+
     if ! pfctl -f "$PF_CONF"; then
         echo "错误：pfctl 加载新规则失败，正在恢复备份配置。"
-        if [ -n "$backup" ] && cp "$backup" "$PF_CONF"; then
-            pfctl -f "$PF_CONF" >/dev/null 2>&1 || echo "警告：恢复备份后 pfctl 加载仍失败，请手动检查。"
-        fi
+        disarm_rollback
+        [ -n "$pf_bak" ] && cp "$pf_bak" "$PF_CONF"
+        if [ -n "$anchor_bak" ]; then cp "$anchor_bak" "$ANCHOR_FILE"; else rm -f "$ANCHOR_FILE"; fi
+        pfctl -f "$PF_CONF" >/dev/null 2>&1 || echo "警告：恢复备份后 pfctl 加载仍失败，请手动检查。"
         echo "状态文件未改动。"
         return 1
+    fi
+    if ! pf_is_enabled; then
+        pfctl -e >/dev/null 2>&1 || echo "警告：PF 规则已加载但启用失败，请手动执行 pfctl -e 检查。"
     fi
 
     # apply 成功后才落正式状态文件
     if [ "$candidate" != "$STATE_FILE" ]; then
         if ! mv "$candidate" "$STATE_FILE"; then
             echo "错误：规则已生效，但状态文件 $STATE_FILE 写入失败，重启后可能恢复旧端口列表！"
+            disarm_rollback
             return 1
         fi
         chmod 600 "$STATE_FILE" 2>/dev/null || true
     fi
-    echo "规则已通过语法检查并生效。"
+    prune_backups
+
+    if [ "$need_confirm" = yes ]; then
+        echo ""
+        printf "%s新规则已生效。防锁死回滚已挂上：%s 秒内不确认，将自动恢复变更前配置。%s\n" "$RED" "$ROLLBACK_SECONDS" "$RESET"
+        echo "请另开一个 SSH 会话实测能登录，然后回来输入 yes 保留新规则。"
+        printf "确认保留请输入 yes（直接回车 = 不保留，等回滚自动恢复）: "
+        read -r ans || ans=""
+        if [ "$ans" = "yes" ] && [ ! -f "$ROLLBACK_FLAG" ]; then
+            disarm_rollback
+            printf "%s已确认保留，新规则持久化完成。%s\n" "$GREEN" "$RESET"
+        elif [ -f "$ROLLBACK_FLAG" ]; then
+            echo "回滚已经触发，配置已恢复到变更前。本次变更未保留。"
+            echo "注意：状态文件已更新为新列表，如需与恢复后的规则一致，请重新执行本操作并及时确认。"
+            rm -f "$ROLLBACK_FLAG" "$ROLLBACK_PID_FILE"
+            return 1
+        else
+            echo "未确认。回滚将在 ${ROLLBACK_SECONDS} 秒到期时自动恢复变更前配置；"
+            echo "状态文件已更新为新列表，如需与恢复后的规则一致，请重新执行本操作并及时确认。"
+            return 1
+        fi
+    else
+        echo "规则已通过语法检查并生效。"
+    fi
 }
 
-view_rules() {
-    echo "--- 当前 PF 规则 ---"
-    pfctl -sr || echo "错误：读取 PF 规则失败（PF 可能未启用）。"
+# ---------- 查看（只读） ----------
+
+view_status() {
+    echo "--- 状态总览 ---"
+    if pf_is_enabled; then
+        echo "PF 状态：已启用"
+    else
+        echo "PF 状态：未启用（规则不生效）"
+    fi
+    if is_managed; then
+        echo "接管状态：已接管（anchor $ANCHOR_NAME，规则文件 $ANCHOR_FILE）"
+    else
+        echo "接管状态：尚未接管（查看可用，首次变更时会先确认接管）"
+    fi
+    if grep -q '^pf_enable="YES"' /etc/rc.conf 2>/dev/null; then
+        echo "开机启用：是（pf_enable=YES）"
+    else
+        echo "开机启用：否"
+    fi
+    echo "SSH 监听端口（自动保留放行）：$(get_ssh_ports | tr '\n' ' ')"
+    if [ -f "$STATE_FILE" ]; then
+        echo "已开放端口条目：$(awk 'END { print NR }' "$STATE_FILE" 2>/dev/null) 条"
+    else
+        echo "已开放端口条目：0 条（状态文件不存在）"
+    fi
+    if pf_is_enabled && is_managed; then
+        echo "黑名单地址数：$(pfctl -a "$ANCHOR_NAME" -t blacklist -T show 2>/dev/null | awk 'END { print NR }')"
+    elif [ -f "$BLACKLIST_FILE" ]; then
+        echo "黑名单地址数：$(awk 'END { print NR }' "$BLACKLIST_FILE" 2>/dev/null)（文件记录，PF 未启用）"
+    else
+        echo "黑名单地址数：0"
+    fi
+    if cron_installed; then
+        echo "黑名单自动过期+落盘：已安装（每 10 分钟）"
+    else
+        echo "黑名单自动过期+落盘：未安装（菜单 10 安装）"
+    fi
+    if ifconfig pflog0 >/dev/null 2>&1; then
+        echo "拦截日志 pflog0：已启用（tcpdump -i pflog0 查看）"
+    else
+        echo "拦截日志 pflog0：未启用（菜单 11 启用）"
+    fi
 }
 
 view_ports() {
-    echo "--- 当前开放端口 ---"
+    echo "--- 已开放端口 ---"
+    echo "SSH（自动保留）：tcp $(get_ssh_ports | tr '\n' ' ')"
     if [ -s "$STATE_FILE" ]; then
         cat "$STATE_FILE"
+    else
+        echo "(除 SSH 外无其他开放端口)"
+    fi
+}
+
+view_rules() {
+    echo "--- 当前生效规则（anchor $ANCHOR_NAME） ---"
+    if ! is_managed; then
+        echo "尚未接管，没有本脚本的规则。主配置 $PF_CONF 现有规则："
+        pfctl -sr 2>/dev/null || echo "（PF 未启用或无规则）"
+        return 0
+    fi
+    pfctl -a "$ANCHOR_NAME" -sr || echo "错误：读取规则失败（PF 可能未启用）。"
+}
+
+view_blacklist() {
+    echo "--- 当前黑名单 ---"
+    if pf_is_enabled && is_managed; then
+        list="$(pfctl -a "$ANCHOR_NAME" -t blacklist -T show 2>/dev/null)"
+    elif [ -f "$BLACKLIST_FILE" ]; then
+        list="$(cat "$BLACKLIST_FILE")"
+        echo "（PF 未启用，以下为文件记录）"
+    else
+        list=""
+    fi
+    if [ -n "$list" ]; then
+        printf '%s\n' "$list"
     else
         echo "(空)"
     fi
 }
 
-open_port() {
-    printf "请输入要开放的端口号 (1-65535): "
-    read -r port || return 1
+# ---------- 变更操作 ----------
 
-    if ! is_port "$port"; then
-        echo "错误：端口号无效。"
+open_port() {
+    printf "请输入要开放的端口或端口段（如 443 或 8000-8010）: "
+    read -r spec || return 1
+    if ! is_port_spec "$spec"; then
+        echo "错误：端口无效（1-65535，端口段起止都要合法且前小后大）。"
         return 1
     fi
 
@@ -349,67 +601,107 @@ open_port() {
     echo "3. TCP 和 UDP"
     printf "输入选项 [1-3]: "
     read -r proto_opt || return 1
+    case "$proto_opt" in
+        1|2|3) ;;
+        *) echo "错误：无效选项。"; return 1 ;;
+    esac
 
+    printf "限制来源 IP/CIDR（直接回车 = 对所有来源开放）: "
+    read -r src || return 1
+    if [ -n "$src" ] && ! is_ip_or_cidr "$src"; then
+        echo "错误：来源 IP/CIDR 格式无效（/0 不允许）。"
+        return 1
+    fi
+
+    ensure_base_files || return 1
     candidate="${STATE_FILE}.candidate.$$"
     cp "$STATE_FILE" "$candidate" || { echo "错误：无法复制状态文件。"; return 1; }
     case "$proto_opt" in
-        1) echo "tcp $port" >> "$candidate" ;;
-        2) echo "udp $port" >> "$candidate" ;;
+        1) echo "tcp $spec $src" >> "$candidate" ;;
+        2) echo "udp $spec $src" >> "$candidate" ;;
         3)
-            echo "tcp $port" >> "$candidate"
-            echo "udp $port" >> "$candidate"
-            ;;
-        *)
-            rm -f "$candidate"
-            echo "错误：无效选项。"
-            return 1
+            echo "tcp $spec $src" >> "$candidate"
+            echo "udp $spec $src" >> "$candidate"
             ;;
     esac
-
-    apply_rules "$candidate" || { rm -f "$candidate"; return 1; }
+    # 开放端口不会锁死自己，不走回滚确认（首次接管除外，apply 内自动升级）
+    apply_rules "$candidate" no || { rm -f "$candidate"; return 1; }
+    echo "已开放：$spec（协议选项 $proto_opt${src:+，来源 $src}）"
 }
 
-delete_port() {
-    printf "请输入要关闭的端口号: "
-    read -r port || return 1
-
-    if ! is_port "$port"; then
-        echo "错误：端口号无效。"
+close_port() {
+    view_ports
+    printf "请输入要关闭的端口或端口段（须与列表中写法一致）: "
+    read -r spec || return 1
+    if ! is_port_spec "$spec"; then
+        echo "错误：端口无效。"
         return 1
     fi
 
     ssh_ports="$(get_ssh_ports)"
     for sp in $ssh_ports; do
-        if [ "$port" = "$sp" ]; then
-            printf "%s警告：%s 是当前 SSH 端口，关闭后将无法再 SSH 登录！%s\n" "$RED" "$port" "$RESET"
-            confirm "确认关闭 SSH 端口吗？" || { echo "已取消。"; return 0; }
+        if [ "$spec" = "$sp" ]; then
+            printf "%s%s 是当前 SSH 端口，脚本强制保留放行，不能关闭。%s\n" "$RED" "$spec" "$RESET"
+            echo "真要关 SSH，请先改 sshd 监听端口并确认新端口能登录，再回来操作。"
+            return 1
         fi
     done
 
+    echo "请选择要关闭的协议："
+    echo "1. TCP"
+    echo "2. UDP"
+    echo "3. TCP 和 UDP"
+    printf "输入选项 [1-3]: "
+    read -r proto_opt || return 1
+    case "$proto_opt" in
+        1) protos="tcp" ;;
+        2) protos="udp" ;;
+        3) protos="tcp udp" ;;
+        *) echo "错误：无效选项。"; return 1 ;;
+    esac
+
+    ensure_base_files || return 1
     candidate="${STATE_FILE}.candidate.$$"
-    if ! awk -v port="$port" '$2 != port { print }' "$STATE_FILE" > "$candidate"; then
+    cp "$STATE_FILE" "$candidate" || { echo "错误：无法复制状态文件。"; return 1; }
+    for p in $protos; do
+        tmp="${candidate}.tmp"
+        awk -v p="$p" -v s="$spec" '!($1 == p && $2 == s) { print }' "$candidate" > "$tmp" \
+            && mv "$tmp" "$candidate" || { rm -f "$candidate" "$tmp"; echo "错误：生成新端口列表失败。"; return 1; }
+    done
+    if cmp -s "$STATE_FILE" "$candidate"; then
         rm -f "$candidate"
-        echo "错误：生成新端口列表失败，状态文件未改动。"
+        echo "列表里没有这条（注意端口段内的单个端口要按整段关闭），未改动。"
         return 1
     fi
-
-    apply_rules "$candidate" || { rm -f "$candidate"; return 1; }
+    confirm "确认关闭 $spec（$protos）吗？" || { rm -f "$candidate"; echo "已取消。"; return 0; }
+    # 关闭端口走回滚确认，防误关关键服务把自己锁在外面
+    apply_rules "$candidate" yes || { rm -f "$candidate"; return 1; }
+    echo "已关闭：$spec（$protos）"
 }
 
-view_blacklist() {
-    echo "--- 当前黑名单 ---"
-    sync_blacklist || return 1
-    if [ -s "$BLACKLIST_FILE" ]; then
-        cat "$BLACKLIST_FILE"
-    else
-        echo "(空)"
+reset_ports() {
+    ssh_ports="$(get_ssh_ports)"
+    echo "将清空开放列表，仅保留 SSH TCP 端口：$(printf '%s' "$ssh_ports" | tr '\n' ' ')"
+    confirm "确认重置吗？" || { echo "已取消。"; return 0; }
+    ensure_base_files || return 1
+    candidate="${STATE_FILE}.candidate.$$"
+    : > "$candidate" || { echo "错误：无法写入临时状态文件。"; return 1; }
+    apply_rules "$candidate" yes || { rm -f "$candidate"; return 1; }
+    echo "已重置，仅保留 SSH 端口。"
+}
+
+require_managed() {
+    if ! is_managed || ! pf_is_enabled; then
+        echo "PF 尚未接管或未启用，黑名单操作无从下手。"
+        echo "先用菜单 3 开放一个端口（或菜单 9 重置）完成首次接管，再回来操作黑名单。"
+        return 1
     fi
 }
 
 ban_ip() {
+    require_managed || return 1
     printf "请输入要封禁的 IP 或 CIDR: "
     read -r ip || return 1
-
     if ! is_ip_or_cidr "$ip"; then
         echo "错误：IP 或 CIDR 格式无效（/0 不允许）。"
         return 1
@@ -418,9 +710,8 @@ ban_ip() {
         echo "错误：该地址覆盖当前 SSH 来源 IP，封禁会导致自己掉线，已拒绝。"
         return 1
     fi
-
-    if ! pfctl -t blacklist -T add "$ip" >/dev/null; then
-        echo "错误：封禁 $ip 失败（PF 可能未启用或地址无效），黑名单文件未改动。"
+    if ! pfctl -a "$ANCHOR_NAME" -t blacklist -T add "$ip" >/dev/null; then
+        echo "错误：封禁 $ip 失败，黑名单文件未改动。"
         return 1
     fi
     pfctl -k "$ip" >/dev/null 2>&1 || true
@@ -429,126 +720,138 @@ ban_ip() {
 }
 
 unban_ip() {
+    require_managed || return 1
     printf "请输入要解封的 IP 或 CIDR: "
     read -r ip || return 1
-
     if ! is_ip_or_cidr "$ip"; then
         echo "错误：IP 或 CIDR 格式无效（/0 不允许）。"
         return 1
     fi
-
-    if ! pfctl -t blacklist -T delete "$ip" >/dev/null 2>&1; then
-        echo "警告：解封 $ip 未成功（可能本就不在黑名单中）。"
+    if ! pfctl -a "$ANCHOR_NAME" -t blacklist -T test "$ip" >/dev/null 2>&1; then
+        echo "$ip 不在黑名单里，无需解封，未改动。"
+        return 1
+    fi
+    if ! pfctl -a "$ANCHOR_NAME" -t blacklist -T delete "$ip" >/dev/null 2>&1; then
+        echo "错误：解封 $ip 失败，黑名单文件未改动。"
+        return 1
     fi
     sync_blacklist || return 1
     echo "已解封并同步保存：$ip"
 }
 
 expire_blacklist() {
-    printf "请输入释放时间，单位秒，默认 86400: "
+    require_managed || return 1
+    printf "释放多久未活动的黑名单地址，单位秒，默认 86400: "
     read -r seconds || return 1
     [ -n "$seconds" ] || seconds="86400"
-
     case "$seconds" in
         ''|*[!0-9]*)
-            echo "错误：时间必须是数字。"
+            echo "错误：时间必须是正整数秒。"
             return 1
             ;;
     esac
-
-    if ! pfctl -t blacklist -T expire "$seconds" >/dev/null; then
+    if [ "$seconds" -le 0 ]; then
+        echo "错误：时间必须大于 0 秒（填 0 会把黑名单全清掉，已拒绝）。"
+        return 1
+    fi
+    if ! pfctl -a "$ANCHOR_NAME" -t blacklist -T expire "$seconds" >/dev/null; then
         echo "错误：释放过期黑名单失败，黑名单文件未改动。"
         return 1
     fi
     sync_blacklist || return 1
-    echo "已释放 $seconds 秒内未活动的黑名单地址，并同步保存。"
+    echo "已释放 $seconds 秒未活动的黑名单地址，并同步保存。"
 }
 
-install_cron_expire() {
-    tmp="/tmp/pf-cron.$$"
-    crontab -l 2>/dev/null | grep -v "$CRON_PATTERN" > "$tmp"
-    echo "$CRON_LINE" >> "$tmp"
-    if crontab "$tmp"; then
-        rm -f "$tmp"
-        echo "已安装每日 03:00 自动释放 24 小时未活动黑名单的定时任务。"
-        echo "当前写入的任务是："
-        echo "$CRON_LINE"
-        echo "你可以运行下面的命令复查："
-        echo "crontab -l | grep 'pfctl -t blacklist'"
+toggle_cron() {
+    if cron_installed; then
+        confirm "黑名单自动过期+落盘已安装，确认移除吗？" || { echo "已取消。"; return 0; }
+        tmp="/tmp/pf-cron.$$"
+        crontab -l 2>/dev/null | grep -v "$CRON_PATTERN" > "$tmp"
+        if crontab "$tmp"; then
+            rm -f "$tmp"
+            echo "已移除。注意：之后 overload 自动封的 IP 只在内核表里，重启会丢。"
+        else
+            rm -f "$tmp"
+            echo "移除 crontab 任务失败，请手动执行 crontab -e 检查。"
+            return 1
+        fi
     else
-        rm -f "$tmp"
-        echo "安装 crontab 失败，请手动执行 crontab -e 检查。"
+        tmp="/tmp/pf-cron.$$"
+        crontab -l 2>/dev/null | grep -v "$CRON_PATTERN" > "$tmp"
+        echo "$CRON_LINE" >> "$tmp"
+        if crontab "$tmp"; then
+            rm -f "$tmp"
+            echo "已安装：每 10 分钟释放 24 小时未活动的黑名单，并把黑名单落盘保存"
+            echo "（overload 自动封的 IP 也会随之持久化，重启不丢）。"
+            echo "复查命令：crontab -l | grep pf_manager"
+        else
+            rm -f "$tmp"
+            echo "安装 crontab 失败，请手动执行 crontab -e 检查。"
+            return 1
+        fi
+    fi
+}
+
+enable_pflog() {
+    if ifconfig pflog0 >/dev/null 2>&1; then
+        echo "pflog0 已启用。查看拦截日志：tcpdump -n -e -ttt -i pflog0"
+        return 0
+    fi
+    confirm "启用 pflog 拦截日志吗（开机自动启用）？" || { echo "已取消。"; return 0; }
+    sysrc pflog_enable="YES" >/dev/null || echo "警告：sysrc pflog_enable 设置失败。"
+    if service pflog start >/dev/null 2>&1 && ifconfig pflog0 >/dev/null 2>&1; then
+        echo "pflog0 已启用。查看拦截日志：tcpdump -n -e -ttt -i pflog0"
+    else
+        echo "错误：pflog 启动失败，请手动检查 service pflog start。"
         return 1
     fi
 }
 
-remove_cron_expire() {
-    if ! cron_expire_installed; then
-        echo "每日自动释放黑名单任务当前未安装。"
-        return 0
-    fi
+# ---------- 主菜单（启动不 apply、不接管，只读探测） ----------
 
-    if ! confirm "确认移除每日自动释放黑名单任务吗？"; then
-        echo "已取消。"
-        return 0
-    fi
-
-    tmp="/tmp/pf-cron.$$"
-    crontab -l 2>/dev/null | grep -v "$CRON_PATTERN" > "$tmp"
-    if crontab "$tmp"; then
-        rm -f "$tmp"
-        echo "已移除每日自动释放黑名单任务。"
-        echo "你可以运行下面的命令复查，正常情况下不会再输出任务："
-        echo "crontab -l | grep 'pfctl -t blacklist'"
-    else
-        rm -f "$tmp"
-        echo "移除 crontab 任务失败，请手动执行 crontab -e 检查。"
-        return 1
-    fi
-}
-
-init_env
+echo "=== FreeBSD PF 防火墙管理 ==="
+if ! is_managed; then
+    echo "提示：尚未接管 PF。查看类操作可直接用；首次变更时会先说明并确认接管。"
+elif ! pf_is_enabled; then
+    printf "%s提示：已接管但 PF 当前未启用，规则不生效；下一次变更 apply 时会自动启用。%s\n" "$RED" "$RESET"
+fi
 
 while :; do
     echo ""
-    echo "=== PF 防火墙管理菜单 ==="
-    echo "1. 查看当前生效规则"
+    echo "--- 菜单 ---"
+    echo "1. 查看状态总览"
     echo "2. 查看已开放端口"
-    echo "3. 开放新端口"
-    echo "4. 删除端口"
-    echo "5. 重置端口列表，仅保留当前 SSH 端口"
-    echo "6. 查看黑名单"
-    echo "7. 手动封禁 IP"
-    echo "8. 解封 IP"
-    echo "9. 释放过期黑名单"
-    if cron_expire_installed; then
-        printf "10. 安装每日自动释放黑名单任务 %s[已安装]%s\n" "$RED" "$RESET"
+    echo "3. 开放端口（TCP/UDP，可端口段，可限来源）"
+    echo "4. 关闭端口"
+    echo "5. 查看黑名单"
+    echo "6. 封禁 IP"
+    echo "7. 解封 IP"
+    echo "8. 释放过期黑名单"
+    echo "9. 重置（清空开放列表，仅保留 SSH）"
+    if cron_installed; then
+        printf "10. 黑名单自动过期+落盘 %s[已安装，选此移除]%s\n" "$GREEN" "$RESET"
     else
-        echo "10. 安装每日自动释放黑名单任务"
+        echo "10. 安装黑名单自动过期+落盘（每 10 分钟）"
     fi
-    echo "11. 移除每日自动释放黑名单任务"
+    echo "11. 启用/查看拦截日志 pflog"
+    echo "12. 查看当前生效规则"
     echo "0. 退出"
-    printf "请选择操作 [0-11]: "
+    printf "请选择操作 [0-12]: "
     read -r choice || exit 0
 
     case "$choice" in
-        1) view_rules ;;
+        1) view_status ;;
         2) view_ports ;;
         3) open_port ;;
-        4) delete_port ;;
-        5)
-            ssh_ports="$(get_ssh_ports)"
-            echo "将保留的 SSH TCP 端口：$(printf '%s' "$ssh_ports" | tr '\n' ' ')"
-            if confirm "确认重置端口列表并仅保留当前 SSH 端口吗？"; then
-                init_zero
-            fi
-            ;;
-        6) view_blacklist ;;
-        7) ban_ip ;;
-        8) unban_ip ;;
-        9) expire_blacklist ;;
-        10) install_cron_expire ;;
-        11) remove_cron_expire ;;
+        4) close_port ;;
+        5) view_blacklist ;;
+        6) ban_ip ;;
+        7) unban_ip ;;
+        8) expire_blacklist ;;
+        9) reset_ports ;;
+        10) toggle_cron ;;
+        11) enable_pflog ;;
+        12) view_rules ;;
         0) exit 0 ;;
         *) echo "无效选项。" ;;
     esac
