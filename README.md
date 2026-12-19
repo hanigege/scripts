@@ -38,36 +38,6 @@ fetch -o /tmp/freebsd_user_ssh_harden.sh https://raw.githubusercontent.com/hanig
 
 
 
-### Debian/Ubuntu iptables 防火墙管理
-
-文件：[`iptables_manager.sh`](./iptables_manager.sh)
-
-适用于 Debian/Ubuntu 的交互式 iptables 管理工具。支持查看规则、放行端口、屏蔽 IP、删除规则、持久化保存、深度加固和紧急恢复全开。会自动安装 `iptables-persistent` 等依赖。
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/hanigege/scripts/main/iptables_manager.sh -o /tmp/iptables_manager.sh && chmod +x /tmp/iptables_manager.sh && sudo /tmp/iptables_manager.sh
-```
-
-### Alpine iptables 防火墙管理
-
-文件：[`alpine_iptables_manager.sh`](./alpine_iptables_manager.sh)
-
-适用于 Alpine Linux 的交互式 iptables 管理工具。支持查看规则、放行端口、屏蔽 IP/CIDR、删除规则、持久化保存、仅保留 SSH 的防火墙加固，以及紧急恢复全开放。脚本会使用 Alpine 的 OpenRC `iptables`/`ip6tables` 服务保存规则。
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/hanigege/scripts/main/alpine_iptables_manager.sh -o /tmp/alpine_iptables_manager.sh && chmod +x /tmp/alpine_iptables_manager.sh && /tmp/alpine_iptables_manager.sh
-```
-
-### Alpine IPv4 防火墙加固备份脚本
-
-文件：[`Alpine_firewall.sh`](./Alpine_firewall.sh)
-
-适用于 Alpine Linux 的 IPv4 防火墙加固备份脚本。会安装 `iptables` 与 OpenRC 服务组件，重置规则后放行 SSH、HTTP、HTTPS、`8000`、`10521` 等 TCP 端口，以及 UDP `443`。
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/hanigege/scripts/main/Alpine_firewall.sh -o /tmp/Alpine_firewall.sh && chmod +x /tmp/Alpine_firewall.sh && /tmp/Alpine_firewall.sh
-```
-
 ### FreeBSD PF 防火墙管理
 
 文件：[`pf_manager.sh`](./pf_manager.sh)
@@ -164,36 +134,6 @@ fetch -o /tmp/freebsd_user_ssh_harden.sh https://raw.githubusercontent.com/hanig
 
 
 
-
-### Debian/Ubuntu iptables manager
-
-File: [`iptables_manager.sh`](./iptables_manager.sh)
-
-Interactive iptables manager for Debian/Ubuntu. It can view rules, open ports, block IP addresses, delete rules, persist rules, apply a hardened baseline, and reset the firewall to an open emergency mode.
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/hanigege/scripts/main/iptables_manager.sh -o /tmp/iptables_manager.sh && chmod +x /tmp/iptables_manager.sh && sudo /tmp/iptables_manager.sh
-```
-
-### Alpine iptables manager
-
-File: [`alpine_iptables_manager.sh`](./alpine_iptables_manager.sh)
-
-Interactive iptables manager for Alpine Linux. It can view rules, open ports, block IP/CIDR ranges, delete rules, persist rules, apply an SSH-preserving hardened baseline, and reset the firewall to an open emergency mode. Rules are saved through Alpine's OpenRC `iptables`/`ip6tables` services.
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/hanigege/scripts/main/alpine_iptables_manager.sh -o /tmp/alpine_iptables_manager.sh && chmod +x /tmp/alpine_iptables_manager.sh && /tmp/alpine_iptables_manager.sh
-```
-
-### Alpine IPv4 firewall hardening backup
-
-File: [`Alpine_firewall.sh`](./Alpine_firewall.sh)
-
-Alpine Linux IPv4 firewall hardening backup script. It installs `iptables` and OpenRC service support, resets rules, then allows SSH, HTTP, HTTPS, TCP `8000`, TCP `10521`, and UDP `443`.
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/hanigege/scripts/main/Alpine_firewall.sh -o /tmp/Alpine_firewall.sh && chmod +x /tmp/Alpine_firewall.sh && /tmp/Alpine_firewall.sh
-```
 
 ### FreeBSD PF firewall manager
 
