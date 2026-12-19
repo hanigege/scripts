@@ -1011,8 +1011,14 @@ f2b_settings_menu() {
 whitelist_apply() {
     sort -u "$WHITELIST_FILE" > "${WHITELIST_FILE}.tmp.$$" && mv "${WHITELIST_FILE}.tmp.$$" "$WHITELIST_FILE"
     chmod 600 "$WHITELIST_FILE" 2>/dev/null || true
+    # persist 表在 pfctl 加载时会把内核表内容写回文件，移出的 IP 会复活；
+    # 先记住期望内容，apply 后恢复文件并强制 replace 内核表
+    desired="$(cat "$WHITELIST_FILE")"
     if is_managed && pf_is_enabled; then
         apply_rules "$STATE_FILE" no || return 1
+        if [ -n "$desired" ]; then printf '%s\n' "$desired" > "$WHITELIST_FILE"; else : > "$WHITELIST_FILE"; fi
+        chmod 600 "$WHITELIST_FILE" 2>/dev/null || true
+        pfctl -a "$ANCHOR_NAME" -t whitelist -T replace -f "$WHITELIST_FILE" >/dev/null 2>&1 || true
     fi
     if f2b_running; then
         f2b_write_jail && service fail2ban restart >/dev/null 2>&1 \
