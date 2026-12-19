@@ -42,7 +42,7 @@ fetch -o /tmp/freebsd_user_ssh_harden.sh https://raw.githubusercontent.com/hanig
 
 文件：[`pf_manager.sh`](./pf_manager.sh)
 
-适用于 FreeBSD PF 的交互式防火墙管理工具（已在 FreeBSD 15 真机全菜单实测）。规则放在独立 anchor 里，不冲掉原有 NAT/rdr 等规则；支持维护 TCP/UDP 开放端口（可限来源）、自动保留当前 SSH 端口且不可误关、持久化黑名单与手动封禁/解封、过期释放、pflog 拦截日志，以及每 10 分钟自动过期+落盘的 cron。菜单 13 集成 fail2ban（保护 SSH，封禁走 PF anchor 与手动黑名单分开，阈值可调）与白名单（常用出口 IP 不误封，同步 fail2ban ignoreip）。首次接管、关端口、重置等危险变更带 120 秒自动回滚防锁死：新规则先真正生效，120 秒内必须在本会话输入 yes 确认保留，超时或直接回车就自动恢复变更前配置。确认前建议另开一个终端实测 SSH 能登录，再回来确认——就算新规则把自己关在门外，2 分钟后也会自动恢复，不用进 VNC 救。
+适用于 FreeBSD PF 的交互式防火墙管理工具（已在 FreeBSD 15 真机全菜单实测）。规则放在独立 anchor 里，不冲掉原有 NAT/rdr 等规则；支持维护 TCP/UDP 开放端口（可限来源）、自动保留当前 SSH 端口且不可误关、持久化黑名单与手动封禁/解封、过期释放、pflog 拦截日志，以及每 10 分钟自动过期+落盘的 cron。菜单 13 集成 fail2ban（保护 SSH，封禁走 PF anchor 与手动黑名单分开，阈值可调；13-9 可添加 FTP/邮件/Web 等受保护服务，自动放行端口+写 jail，13-10 移除）与白名单（常用出口 IP 不误封，同步 fail2ban ignoreip）。首次接管、关端口、重置等危险变更带 120 秒自动回滚防锁死：新规则先真正生效，120 秒内必须在本会话输入 yes 确认保留，超时或直接回车就自动恢复变更前配置。确认前建议另开一个终端实测 SSH 能登录，再回来确认——就算新规则把自己关在门外，2 分钟后也会自动恢复，不用进 VNC 救。
 
 ```sh
 fetch -o /root/pf-manager.sh https://raw.githubusercontent.com/hanigege/scripts/main/pf_manager.sh && chmod 700 /root/pf-manager.sh && /root/pf-manager.sh
@@ -52,7 +52,7 @@ fetch -o /root/pf-manager.sh https://raw.githubusercontent.com/hanigege/scripts/
 
 文件：[`linux_firewall_manager.sh`](./linux_firewall_manager.sh)
 
-适用于 Debian/Ubuntu/Alpine 的交互式防火墙管理，nftables 后端（独立 table，不冲 Docker 规则，只管入站）。菜单与 FreeBSD 版 pf_manager 对齐：开放/关闭端口（TCP/UDP/端口段/限来源）、黑名单封解与过期、重置仅保留 SSH、日志查看；菜单 13 是 fail2ban 一键安装/启用/停用/卸载、阈值设置、封禁名单与解封，外加白名单防误封（同步 fail2ban ignoreip）。普通用户可直接运行（内部 sudo），SSH 端口自动探测保活，危险变更带 120 秒自动回滚防锁死：新规则先生效，120 秒内输入 yes 才保留，超时自动恢复变更前配置；确认前另开终端实测 SSH 登录。隔离干跑通过，Linux 真机待补测。
+适用于 Debian/Ubuntu/Alpine 的交互式防火墙管理，nftables 后端（独立 table，不冲 Docker 规则，只管入站）。菜单与 FreeBSD 版 pf_manager 对齐：开放/关闭端口（TCP/UDP/端口段/限来源）、黑名单封解与过期、重置仅保留 SSH、日志查看；菜单 13 是 fail2ban 一键安装/启用/停用/卸载、阈值设置、封禁名单与解封，13-9 可添加 FTP/邮件/Web 等受保护服务（自动放行端口+写 jail），13-10 移除，外加白名单防误封（同步 fail2ban ignoreip）。普通用户可直接运行（内部 sudo），SSH 端口自动探测保活，危险变更带 120 秒自动回滚防锁死：新规则先生效，120 秒内输入 yes 才保留，超时自动恢复变更前配置；确认前另开终端实测 SSH 登录。隔离干跑通过，Linux 真机待补测。
 
 ```sh
 curl -fsSL -o linux_firewall_manager.sh https://raw.githubusercontent.com/hanigege/scripts/main/linux_firewall_manager.sh && bash linux_firewall_manager.sh
@@ -139,7 +139,7 @@ fetch -o /tmp/freebsd_user_ssh_harden.sh https://raw.githubusercontent.com/hanig
 
 File: [`pf_manager.sh`](./pf_manager.sh)
 
-Interactive PF firewall manager for FreeBSD (verified on a real FreeBSD 15 host). Rules live in a dedicated anchor without clobbering existing NAT/rdr rules; manages TCP/UDP allowed ports, always keeps the current SSH port open, maintains a persistent blacklist with ban/unban and expiry, pflog logging, a 10-minute blacklist sync cron, plus menu 13 fail2ban integration (SSH protection, PF-anchor bans separate from the manual blacklist, tunable thresholds) and a whitelist synced to fail2ban ignoreip. Risky changes (first takeover, closing ports, reset) arm a 120-second auto-rollback: new rules take effect first, you must type yes within 120 seconds to keep them, otherwise the previous config is restored automatically. Test SSH login in a second terminal before confirming.
+Interactive PF firewall manager for FreeBSD (verified on a real FreeBSD 15 host). Rules live in a dedicated anchor without clobbering existing NAT/rdr rules; manages TCP/UDP allowed ports, always keeps the current SSH port open, maintains a persistent blacklist with ban/unban and expiry, pflog logging, a 10-minute blacklist sync cron, plus menu 13 fail2ban integration (SSH protection, PF-anchor bans separate from the manual blacklist, tunable thresholds, 13-9 adds protected services like FTP/mail/web with auto port opening, 13-10 removes them) and a whitelist synced to fail2ban ignoreip. Risky changes (first takeover, closing ports, reset) arm a 120-second auto-rollback: new rules take effect first, you must type yes within 120 seconds to keep them, otherwise the previous config is restored automatically. Test SSH login in a second terminal before confirming.
 
 ```sh
 fetch -o /root/pf-manager.sh https://raw.githubusercontent.com/hanigege/scripts/main/pf_manager.sh && chmod 700 /root/pf-manager.sh && /root/pf-manager.sh
@@ -149,7 +149,7 @@ fetch -o /root/pf-manager.sh https://raw.githubusercontent.com/hanigege/scripts/
 
 File: [`linux_firewall_manager.sh`](./linux_firewall_manager.sh)
 
-Interactive nftables firewall manager for Debian/Ubuntu/Alpine (dedicated table, Docker-safe, inbound only), menu aligned with the FreeBSD pf_manager: ports, blacklist, reset, logs, plus menu 13 fail2ban one-click install/enable/disable/uninstall, thresholds, ban list, and a whitelist synced to ignoreip. Runs as a regular user via sudo; SSH port auto-kept; risky changes arm a 120-second auto-rollback (type yes to keep, timeout restores the previous config; test SSH in a second terminal first). Dry-run verified; real-machine test pending.
+Interactive nftables firewall manager for Debian/Ubuntu/Alpine (dedicated table, Docker-safe, inbound only), menu aligned with the FreeBSD pf_manager: ports, blacklist, reset, logs, plus menu 13 fail2ban one-click install/enable/disable/uninstall, thresholds, ban list, 13-9 adds protected services (FTP/mail/web, auto port opening), 13-10 removes them, and a whitelist synced to ignoreip. Runs as a regular user via sudo; SSH port auto-kept; risky changes arm a 120-second auto-rollback (type yes to keep, timeout restores the previous config; test SSH in a second terminal first). Dry-run verified; real-machine test pending.
 
 ```sh
 curl -fsSL -o linux_firewall_manager.sh https://raw.githubusercontent.com/hanigege/scripts/main/linux_firewall_manager.sh && bash linux_firewall_manager.sh

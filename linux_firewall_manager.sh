@@ -24,6 +24,7 @@ STATE_FILE="/etc/fw_ports.list"
 BLACKLIST_FILE="/etc/fw_blacklist.txt"
 WHITELIST_FILE="/etc/fw_whitelist.txt"
 F2B_SETTINGS="/etc/fw_fail2ban.conf"
+F2B_SERVICES="/etc/fw_fail2ban_services.conf"
 NFT_CONF="/etc/nftables-fw-manager.conf"
 NFT_MAIN="/etc/nftables.conf"
 MARK="# >>> fw_manager include >>>"
@@ -433,6 +434,20 @@ port = $ssh_csv
 filter = sshd[mode=aggressive]
 EOF
     [ -n "$logpath" ] && echo "logpath = $logpath" >> "$tmp_jail"
+    if $SUDO test -f "$F2B_SERVICES"; then
+        while IFS='|' read -r j_name j_filter j_log j_ports; do
+            [ -n "$j_name" ] || continue
+            cat >> "$tmp_jail" <<EOF2
+
+[$j_name]
+enabled = true
+port = $j_ports
+filter = $j_filter
+backend = polling
+logpath = $j_log
+EOF2
+        done < <($SUDO cat "$F2B_SERVICES")
+    fi
     $SUDO mkdir -p "$(dirname "$F2B_JAIL")"
     $SUDO install -m 644 "$tmp_jail" "$F2B_JAIL" && rm -f "$tmp_jail"
 }
@@ -539,6 +554,91 @@ whitelist_remove() {
     whitelist_apply
     echo "已移出白名单：$ip"
 }
+# 添加受保护服务：services 文件 + nft 放行端口 + 重写 jail + 重启
+f2b_add_service_entry() {
+    svc_name="$1"; svc_filter="$2"; svc_log="$3"; svc_ports="$4"
+    case "$svc_name" in *[!a-zA-Z0-9_-]*|"") echo "错误：服务名只能用字母数字-_。"; return 1;; esac
+    case "$svc_filter" in *[!a-zA-Z0-9_.-]*|"") echo "错误：过滤器名不合法。"; return 1;; esac
+    case "$svc_log" in /*) ;; *) echo "错误：日志路径要写绝对路径。"; return 1;; esac
+    $SUDO touch "$F2B_SERVICES" 2>/dev/null || { echo "错误：写不了 $F2B_SERVICES。"; return 1; }
+    if $SUDO grep -q "^${svc_name}|" "$F2B_SERVICES"; then
+        echo "服务 $svc_name 已在保护名单里，先用菜单 13-10 移除再添加。"; return 1
+    fi
+    if ! $SUDO test -f "$svc_log"; then
+        $SUDO mkdir -p "$(dirname "$svc_log")" && $SUDO touch "$svc_log" \
+            && echo "提示：日志 $svc_log 还不存在，已建空文件占位；确认服务确实往这里写日志，否则保护不生效。"
+    fi
+    printf '%s|%s|%s|%s\n' "$svc_name" "$svc_filter" "$svc_log" "$svc_ports" | $SUDO tee -a "$F2B_SERVICES" >/dev/null
+    $SUDO chmod 600 "$F2B_SERVICES"
+    ensure_base_files || return 1
+    candidate="$(mktemp)"; $SUDO cat "$STATE_FILE" > "$candidate"
+    oldifs="$IFS"; IFS=','
+    for one_port in $svc_ports; do
+        grep -qx "tcp $one_port " "$candidate" || grep -qx "tcp $one_port" "$candidate" \
+            || echo "tcp $one_port " >> "$candidate"
+    done
+    IFS="$oldifs"
+    if ! apply_rules "$candidate" no; then rm -f "$candidate"; echo "错误：放行端口失败，服务已记录，修好后菜单 12 重新应用。"; return 1; fi
+    rm -f "$candidate"
+    f2b_write_jail || { echo "错误：写 jail 失败。"; return 1; }
+    if f2b_running; then
+        svc_restart fail2ban >/dev/null 2>&1 || { echo "错误：fail2ban 重启失败（多半是过滤器名或日志路径不对）。"; return 1; }
+        sleep 2
+        if $SUDO fail2ban-client status "$svc_name" >/dev/null 2>&1; then
+            echo "已添加受保护服务 $svc_name：端口 $svc_ports 已放行，失败登录将被封禁（阈值同 SSH）。"
+        else
+            echo "警告：jail $svc_name 未生效，查 fail2ban 日志。"
+        fi
+    else
+        echo "已记录受保护服务 $svc_name 并放行端口 $svc_ports；fail2ban 未运行，菜单 13-1 启用后一并生效。"
+    fi
+}
+
+f2b_add_service() {
+    echo "选择要加 fail2ban 保护的服务（自动放行端口+写 jail）："
+    echo "1. FTP（vsftpd，端口 21）"
+    echo "2. FTP（pure-ftpd，端口 21）"
+    echo "3. 邮件 Postfix（端口 25,587）"
+    echo "4. 邮件 Dovecot（端口 143,993,110,995）"
+    echo "5. Web 登录 Apache（端口 80,443）"
+    echo "6. Web 登录 nginx（端口 80,443）"
+    echo "7. 自定义（jail 名+过滤器+日志路径+端口）"
+    echo "0. 取消"
+    printf "请选择 [0-7]: "; read -r pick || return 0
+    case "$pick" in
+        1) echo "提示：vsftpd 需在 vsftpd.conf 开 xferlog_enable=YES 并确认日志路径。"
+           f2b_add_service_entry vsftpd vsftpd /var/log/vsftpd.log 21 ;;
+        2) f2b_add_service_entry pure-ftpd pure-ftpd /var/log/pureftpd.log 21 ;;
+        3) f2b_add_service_entry postfix postfix /var/log/mail.log 25,587 ;;
+        4) f2b_add_service_entry dovecot dovecot /var/log/mail.log 143,993,110,995 ;;
+        5) f2b_add_service_entry apache-auth apache-auth /var/log/apache2/error.log 80,443 ;;
+        6) f2b_add_service_entry nginx-http-auth nginx-http-auth /var/log/nginx/error.log 80,443 ;;
+        7)
+            printf "jail 名（如 myftp）: "; read -r c_name || return 0
+            printf "过滤器名（fail2ban 自带，如 vsftpd）: "; read -r c_filter || return 0
+            printf "日志绝对路径: "; read -r c_log || return 0
+            printf "端口（多个逗号分隔，如 21,2121）: "; read -r c_ports || return 0
+            f2b_add_service_entry "$c_name" "$c_filter" "$c_log" "$c_ports" ;;
+        0) return 0 ;;
+        *) echo "无效选项。" ;;
+    esac
+    echo "注意：FTP 被动模式的数据端口段也要在主菜单 3 开放，fail2ban 只封登录端口。"
+}
+
+f2b_remove_service() {
+    if ! $SUDO test -s "$F2B_SERVICES"; then echo "没有附加受保护服务（SSH 是默认保护，不在此列）。"; return 0; fi
+    echo "当前附加受保护服务："
+    $SUDO nl -ba "$F2B_SERVICES"
+    printf "输入要移除的序号（0 取消）: "; read -r idx || return 0
+    case "$idx" in ''|*[!0-9]*|0) echo "已取消。"; return 0;; esac
+    svc_name="$($SUDO sed -n "${idx}p" "$F2B_SERVICES" | cut -d'|' -f1)"
+    [ -n "$svc_name" ] || { echo "序号不对。"; return 1; }
+    confirm "移除 $svc_name 的 fail2ban 保护（端口放行保留，需要关端口去主菜单 4）？" || { echo "已取消。"; return 0; }
+    $SUDO sed -i "${idx}d" "$F2B_SERVICES"
+    f2b_write_jail
+    if f2b_running; then svc_restart fail2ban >/dev/null 2>&1 && echo "已移除 $svc_name，fail2ban 已重启。"; fi
+}
+
 fail2ban_menu() {
     while :; do
         echo ""; echo "--- fail2ban / 白名单 ---"
@@ -552,12 +652,14 @@ fail2ban_menu() {
         echo "6. 白名单：添加 IP"
         echo "7. 白名单：查看/移出 IP"
         echo "8. 卸载 fail2ban"
+        echo "9. 添加受保护服务（FTP/邮件/Web/自定义）"
+        echo "10. 移除受保护服务"
         echo "0. 返回主菜单"
-        printf "请选择 [0-8]: "; read -r sub || return 0
+        printf "请选择 [0-10]: "; read -r sub || return 0
         case "$sub" in
             1) f2b_enable ;; 2) f2b_disable ;; 3) f2b_status ;; 4) f2b_unban ;;
             5) f2b_settings_menu ;; 6) whitelist_add ;; 7) whitelist_remove ;;
-            8) f2b_uninstall ;; 0) return 0 ;; *) echo "无效选项。" ;;
+            8) f2b_uninstall ;; 9) f2b_add_service ;; 10) f2b_remove_service ;; 0) return 0 ;; *) echo "无效选项。" ;;
         esac
     done
 }
