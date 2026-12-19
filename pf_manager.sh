@@ -1048,7 +1048,7 @@ whitelist_remove() {
     read -r ip || return 1
     [ -n "$ip" ] || { echo "已取消。"; return 0; }
     grep -qxF "$ip" "$WHITELIST_FILE" || { echo "$ip 不在白名单里，未改动。"; return 1; }
-    grep -vxF "$ip" "$WHITELIST_FILE" > "${WHITELIST_FILE}.tmp.$$" \
+    { grep -vxF "$ip" "$WHITELIST_FILE" || true; } > "${WHITELIST_FILE}.tmp.$$" \
         && mv "${WHITELIST_FILE}.tmp.$$" "$WHITELIST_FILE"
     whitelist_apply || return 1
     echo "已移出白名单：$ip"
