@@ -21,7 +21,7 @@
 #       tcp 8443 203.0.113.0/24
 # 黑名单文件 /etc/pf_blacklist.txt（anchor 内 table <blacklist> 的持久化副本）
 #
-# 未在真 FreeBSD 机器上验证过（PF 语法按官方 pf.conf(5) 写法静态核对）。
+# 已在 FreeBSD 15.0 真机全菜单实测（2026-12-19，232 主机）。
 
 set -u
 
@@ -315,22 +315,22 @@ write_anchor_rules() {
         done
     } > "$ANCHOR_TMP" || return 1
 
-    while read -r proto spec src; do
-        [ -n "$proto" ] || continue
-        [ -n "$spec" ] || continue
+    while read -r r_proto r_spec r_src; do
+        [ -n "$r_proto" ] || continue
+        [ -n "$r_spec" ] || continue
         # 与 SSH 同端口的 tcp 行已由上面强制并入，跳过避免重复
         skip=false
-        if [ "$proto" = "tcp" ]; then
+        if [ "$r_proto" = "tcp" ]; then
             for sp in $ssh_ports; do
-                [ "$spec" = "$sp" ] && skip=true
+                [ "$r_spec" = "$sp" ] && skip=true
             done
         fi
         [ "$skip" = true ] && continue
 
-        pf_port="$(printf '%s' "$spec" | tr '-' ':')"
+        pf_port="$(printf '%s' "$r_spec" | tr '-' ':')"
         from="any"
-        [ -n "${src:-}" ] && from="$src"
-        case "$proto" in
+        [ -n "${r_src:-}" ] && from="$r_src"
+        case "$r_proto" in
             tcp)
                 # overload 只进黑名单、不 flush：已有连接（包括同出口他人的 SSH）不断
                 echo "pass in quick proto tcp from $from to any port $pf_port flags S/SA keep state (max-src-conn 80, max-src-conn-rate 30/10, overload <blacklist>)" >> "$ANCHOR_TMP" || return 1
