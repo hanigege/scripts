@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # 新机器初始化：系统基础（上海时区+释放53端口）/ SSH 公钥+端口+加固 / tmux / Neovim / 中文语言环境
 # 交互菜单：一键全部，或分别安装。支持 Debian/Ubuntu、Alpine（RHEL 系尽力）。
-# 用法：bash server_setup.sh    （系统基础/SSH 模块需要 root；tmux/nvim 配置写到目标用户家目录）
+# 用法：bash server_setup.sh    （root 或普通用户均可：普通用户运行时特权步骤内部 sudo 提权，
+# SSH 公钥装到目标用户、加固为禁 root+仅该用户公钥登录；root 运行时公钥装 root）
 # Alpine 新机没有 bash/curl，先执行：apk add bash curl
 
 set -u
@@ -42,9 +43,9 @@ detect_os() {
 
 pkg_install() {
     case "$PKG" in
-        apt) DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$@" ;;
-        apk) apk add --no-cache "$@" ;;
-        dnf) dnf install -y -q "$@" ;;
+        apt) $SUDO env DEBIAN_FRONTEND=noninteractive apt-get update -qq && $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$@" ;;
+        apk) $SUDO apk add --no-cache "$@" ;;
+        dnf) $SUDO dnf install -y -q "$@" ;;
         *) err "不支持的系统（$OS_ID），请手动安装: $*"; return 1 ;;
     esac
 }
@@ -54,10 +55,24 @@ TARGET_USER="${SUDO_USER:-$(id -un)}"
 TARGET_HOME="$(getent passwd "$TARGET_USER" 2>/dev/null | cut -d: -f6)"
 [ -n "$TARGET_HOME" ] || TARGET_HOME="$HOME"
 
+# 特权前缀：root 运行为空；普通用户运行走 sudo（改系统配置/装包/重启服务时用）
+SUDO=""
+if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then SUDO="sudo"; fi
+
+ensure_privilege() { # 系统级模块入口校验：root 或可用 sudo
+    if [ "$(id -u)" -eq 0 ]; then return 0; fi
+    if [ -z "$SUDO" ]; then
+        err "当前是普通用户且没有 sudo，无法修改系统配置；请用有 sudo 权限的账号或 root 运行"
+        return 1
+    fi
+    say "普通用户运行：系统级步骤将通过 sudo 提权（可能需要输入你的密码）"
+    sudo -v || { err "sudo 验证失败，未做任何修改"; return 1; }
+}
+
 backup_file() { # 存在则带时间戳备份
     [ -e "$1" ] || return 0
     local bak="$1.bak.$(date +%Y%m%d%H%M%S)"
-    cp -a "$1" "$bak" && say "已备份 $1 -> $bak"
+    $SUDO cp -a "$1" "$bak" && say "已备份 $1 -> $bak"
 }
 
 # ---------- 系统基础：上海时区 + 释放 53 端口 ----------
@@ -82,14 +97,14 @@ setup_timezone() {
         say "时区：${cur:-未知} -> $tz（如需回滚：ln -sf /usr/share/zoneinfo/${cur:-UTC} /etc/localtime）"
     fi
     # 有 systemd 优先 timedatectl；容器等环境失败则回退软链
-    if command -v timedatectl >/dev/null 2>&1 && timedatectl set-timezone "$tz" 2>/dev/null; then
+    if command -v timedatectl >/dev/null 2>&1 && $SUDO timedatectl set-timezone "$tz" 2>/dev/null; then
         :
     else
         if [ ! -e "/usr/share/zoneinfo/$tz" ]; then
             pkg_install tzdata || { err "tzdata 安装失败，时区未改"; return 1; }
         fi
-        ln -sf "/usr/share/zoneinfo/$tz" /etc/localtime || { err "时区软链设置失败"; return 1; }
-        printf '%s\n' "$tz" > /etc/timezone 2>/dev/null || true
+        $SUDO ln -sf "/usr/share/zoneinfo/$tz" /etc/localtime || { err "时区软链设置失败"; return 1; }
+        printf '%s\n' "$tz" | $SUDO tee /etc/timezone >/dev/null 2>&1 || true
     fi
     say "时区完成：$(date '+%Y-%m-%d %H:%M:%S %Z')"
 }
@@ -129,9 +144,9 @@ setup_release53() {
     local dropin_dir="/etc/systemd/resolved.conf.d"
     local dropin="$dropin_dir/99-server-setup-no-stub.conf"
     local dropin_existed=0
-    mkdir -p "$dropin_dir" || { err "无法创建 $dropin_dir"; return 1; }
+    $SUDO mkdir -p "$dropin_dir" || { err "无法创建 $dropin_dir"; return 1; }
     if [ -e "$dropin" ]; then dropin_existed=1; backup_file "$dropin"; fi
-    printf '# 由 server_setup.sh 生成：关闭 resolved 本地 stub 监听，释放 53 端口\n[Resolve]\nDNSStubListener=no\n' > "$dropin" \
+    printf '# 由 server_setup.sh 生成：关闭 resolved 本地 stub 监听，释放 53 端口\n[Resolve]\nDNSStubListener=no\n' | $SUDO tee "$dropin" >/dev/null \
         || { err "写入 $dropin 失败，未做其它修改"; return 1; }
 
     # resolv.conf 保护：stub 关掉后若还指着 127.0.0.53，解析会断。
@@ -143,7 +158,7 @@ setup_release53() {
         case "$resolv_old_link" in
             *stub-resolv.conf)
                 if [ -e /run/systemd/resolve/resolv.conf ]; then
-                    ln -sf /run/systemd/resolve/resolv.conf /etc/resolv.conf
+                    $SUDO ln -sf /run/systemd/resolve/resolv.conf /etc/resolv.conf
                     say "resolv.conf 已改指上游名单版（原指 stub，stub 关闭后会断解析）"
                 else
                     warn "/run/systemd/resolve/resolv.conf 不存在，resolv.conf 未改，stub 关闭后请手动确认 DNS"
@@ -158,15 +173,15 @@ setup_release53() {
         if [ -s /run/systemd/resolve/resolv.conf ]; then
             backup_file /etc/resolv.conf
             resolv_backup="$(ls -t /etc/resolv.conf.bak.* 2>/dev/null | head -1)"
-            cp /run/systemd/resolve/resolv.conf /etc/resolv.conf
+            $SUDO cp /run/systemd/resolve/resolv.conf /etc/resolv.conf
             say "resolv.conf 原只有 stub 地址，已备份并换成上游服务器名单"
         else
             warn "resolv.conf 只有 stub 地址且拿不到上游名单，未改它，stub 关闭后请手动确认 DNS"
         fi
     fi
 
-    systemctl reload-or-restart systemd-resolved 2>/dev/null \
-        || systemctl restart systemd-resolved 2>/dev/null
+    $SUDO systemctl reload-or-restart systemd-resolved 2>/dev/null \
+        || $SUDO systemctl restart systemd-resolved 2>/dev/null
 
     # 验收：stub 不再监听 53，且改前能解析则改后也必须能
     local ok=0
@@ -179,11 +194,11 @@ setup_release53() {
     fi
     if [ "$ok" -ne 0 ]; then
         err "释放 53 后验收未通过（stub 仍在监听或 DNS 解析中断），正在自动回滚"
-        if [ "$dropin_existed" -eq 0 ]; then rm -f "$dropin"; fi
-        if [ -n "$resolv_old_link" ]; then ln -sf "$resolv_old_link" /etc/resolv.conf; fi
-        if [ -n "$resolv_backup" ]; then cp -a "$resolv_backup" /etc/resolv.conf; fi
-        systemctl reload-or-restart systemd-resolved 2>/dev/null \
-            || systemctl restart systemd-resolved 2>/dev/null
+        if [ "$dropin_existed" -eq 0 ]; then $SUDO rm -f "$dropin"; fi
+        if [ -n "$resolv_old_link" ]; then $SUDO ln -sf "$resolv_old_link" /etc/resolv.conf; fi
+        if [ -n "$resolv_backup" ]; then $SUDO cp -a "$resolv_backup" /etc/resolv.conf; fi
+        $SUDO systemctl reload-or-restart systemd-resolved 2>/dev/null \
+            || $SUDO systemctl restart systemd-resolved 2>/dev/null
         err "已回滚到改动前状态，请检查 systemd-resolved 状态后重试"
         return 1
     fi
@@ -193,7 +208,7 @@ setup_release53() {
 
 setup_system() {
     say "=== 系统基础：上海时区 + 释放 53 端口 ==="
-    if [ "$(id -u)" -ne 0 ]; then err "系统基础模块需要 root 运行"; return 1; fi
+    ensure_privilege || return 1
     local rc=0
     setup_timezone || rc=1
     setup_release53 || rc=1
@@ -243,13 +258,19 @@ append_keys() { # append_keys 来源文件 authorized_keys，去重追加
 
 setup_ssh() {
     say "=== SSH：GitHub 公钥 + 改端口 + 加固 ==="
-    if [ "$(id -u)" -ne 0 ]; then err "SSH 模块需要 root 运行"; return 1; fi
+    ensure_privilege || return 1
     command -v ssh-keygen >/dev/null || pkg_install openssh-client 2>/dev/null || pkg_install openssh-keygen || return 1
     command -v curl >/dev/null || pkg_install curl || return 1
 
-    local root_home auth_keys
-    root_home="$(getent passwd root | cut -d: -f6)"; root_home="${root_home:-/root}"
-    auth_keys="$root_home/.ssh/authorized_keys"
+    # 登录用户 = 目标用户：root 运行（无 SUDO_USER）装 root 并保留 root 公钥登录；
+    # 普通用户运行或 sudo 运行时装该用户，加固为禁 root、仅该用户可登录
+    local login_user="$TARGET_USER" login_home="$TARGET_HOME" auth_keys
+    auth_keys="$login_home/.ssh/authorized_keys"
+    if [ "$login_user" = "root" ]; then
+        say "模式：root 公钥登录（PermitRootLogin prohibit-password）"
+    else
+        say "模式：普通用户 $login_user 公钥登录（禁 root 登录，仅 $login_user 可登录）"
+    fi
 
     # 1) GitHub 公钥导入（校验+指纹确认，防打错用户名给陌生人开门）
     local gh_user=""
@@ -268,11 +289,15 @@ setup_ssh() {
     if ! show_keys "$tmp_keys"; then
         err "下载内容里没有有效公钥，未做任何修改"; rm -f "$tmp_keys"; return 1
     fi
-    if ! confirm "确认这些指纹是你自己的钥匙，导入到 root 的 authorized_keys？"; then
+    if ! confirm "确认这些指纹是你自己的钥匙，导入到 $login_user 的 authorized_keys？"; then
         warn "已取消，未做任何修改"; rm -f "$tmp_keys"; return 1
     fi
     append_keys "$tmp_keys" "$auth_keys"
     rm -f "$tmp_keys"
+    # sudo 运行时文件属主可能是 root，修回登录用户（sshd 对属主/权限严格）
+    if [ "$(id -u)" -eq 0 ] && [ "$login_user" != "root" ]; then
+        chown -R "$login_user" "$login_home/.ssh" 2>/dev/null || true
+    fi
 
     # 2) 关密码前硬校验
     if ! valid_pubkey_file "$auth_keys"; then
@@ -297,11 +322,23 @@ setup_ssh() {
     local sshd_config="/etc/ssh/sshd_config" tmp_cfg
     [ -f "$sshd_config" ] || { err "找不到 $sshd_config"; return 1; }
     backup_file "$sshd_config"
-    tmp_cfg="$(mktemp "$(dirname "$sshd_config")/.sshd_config.XXXXXX")" || return 1
+    # 原配置可能 600 权限普通用户读不了，经 sudo 读出；读不到就中止，
+    # 不能静默生成丢了原有 Match 块等内容的残缺配置
+    local tmp_orig; tmp_orig="$(mktemp)" || return 1
+    if ! $SUDO cat "$sshd_config" > "$tmp_orig" || [ ! -s "$tmp_orig" ]; then
+        err "读取 $sshd_config 失败，未做任何修改"
+        rm -f "$tmp_orig"; return 1
+    fi
+    tmp_cfg="$(mktemp)" || { rm -f "$tmp_orig"; return 1; }
     {
         printf '# 由 server_setup.sh 生成 %s\n' "$(date '+%Y-%m-%d %H:%M:%S')"
         printf 'Port %s\n' "$ssh_port"
-        printf 'PermitRootLogin prohibit-password\n'
+        if [ "$login_user" = "root" ]; then
+            printf 'PermitRootLogin prohibit-password\n'
+        else
+            printf 'PermitRootLogin no\n'
+            printf 'AllowUsers %s\n' "$login_user"
+        fi
         printf 'PubkeyAuthentication yes\n'
         printf 'PasswordAuthentication no\n'
         printf 'KbdInteractiveAuthentication no\n'
@@ -314,43 +351,44 @@ setup_ssh() {
         awk '
             BEGIN { IGNORECASE=1; in_match=0 }
             /^[[:space:]]*Match[[:space:]]/ { in_match=1 }
-            !in_match && /^[[:space:]]*(Port|PermitRootLogin|PubkeyAuthentication|PasswordAuthentication|KbdInteractiveAuthentication|ChallengeResponseAuthentication|PermitEmptyPasswords|MaxAuthTries|LoginGraceTime|X11Forwarding|AllowAgentForwarding)[[:space:]]/ { next }
+            !in_match && /^[[:space:]]*(Port|PermitRootLogin|AllowUsers|AllowGroups|DenyUsers|DenyGroups|PubkeyAuthentication|PasswordAuthentication|KbdInteractiveAuthentication|ChallengeResponseAuthentication|PermitEmptyPasswords|MaxAuthTries|LoginGraceTime|X11Forwarding|AllowAgentForwarding)[[:space:]]/ { next }
             { print }
-        ' "$sshd_config"
+        ' "$tmp_orig"
     } > "$tmp_cfg"
+    rm -f "$tmp_orig"
     chmod 600 "$tmp_cfg"
-    if ! sshd -t -f "$tmp_cfg"; then
+    if ! $SUDO sshd -t -f "$tmp_cfg"; then
         err "新配置校验失败，未替换原配置（备份在 ${sshd_config}.bak.*）"
         rm -f "$tmp_cfg"; return 1
     fi
-    mv "$tmp_cfg" "$sshd_config"
+    $SUDO install -m 600 "$tmp_cfg" "$sshd_config" && rm -f "$tmp_cfg"
 
     # SELinux 强制模式下给新端口打标签
     if command -v getenforce >/dev/null && [ "$(getenforce)" = "Enforcing" ] && command -v semanage >/dev/null; then
-        semanage port -a -t ssh_port_t -p tcp "$ssh_port" 2>/dev/null \
-            || semanage port -m -t ssh_port_t -p tcp "$ssh_port" 2>/dev/null \
+        $SUDO semanage port -a -t ssh_port_t -p tcp "$ssh_port" 2>/dev/null \
+            || $SUDO semanage port -m -t ssh_port_t -p tcp "$ssh_port" 2>/dev/null \
             || warn "SELinux 端口标签设置失败，sshd 可能起不来"
     fi
 
     # 5) 重启 SSH（含 Ubuntu ssh.socket 激活的情况）
     if command -v systemctl >/dev/null; then
         if systemctl cat ssh.socket >/dev/null 2>&1; then
-            mkdir -p /etc/systemd/system/ssh.socket.d
+            $SUDO mkdir -p /etc/systemd/system/ssh.socket.d
             printf '[Socket]\nListenStream=\nListenStream=%s\n' "$ssh_port" \
-                > /etc/systemd/system/ssh.socket.d/override.conf
-            systemctl daemon-reload
-            systemctl restart ssh.socket 2>/dev/null || true
+                | $SUDO tee /etc/systemd/system/ssh.socket.d/override.conf >/dev/null
+            $SUDO systemctl daemon-reload
+            $SUDO systemctl restart ssh.socket 2>/dev/null || true
         fi
-        systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null \
+        $SUDO systemctl restart ssh 2>/dev/null || $SUDO systemctl restart sshd 2>/dev/null \
             || { err "SSH 服务重启失败，请勿断开当前会话，检查配置与备份"; return 1; }
     elif command -v rc-service >/dev/null; then
-        rc-service sshd restart || { err "SSH 服务重启失败，请勿断开当前会话"; return 1; }
+        $SUDO rc-service sshd restart || { err "SSH 服务重启失败，请勿断开当前会话"; return 1; }
     else
         warn "未识别服务管理器，请手动重启 sshd"
     fi
 
     say "SSH 已改到端口 $ssh_port，仅公钥登录。"
-    warn "先不要断开当前会话！另开一个终端验证能登录再关： ssh -p $ssh_port root@<本机IP>"
+    warn "先不要断开当前会话！另开一个终端验证能登录再关： ssh -p $ssh_port $login_user@<本机IP>"
 }
 
 # ---------- tmux ----------
@@ -432,9 +470,9 @@ install_nvim_tarball() {
     else
         warn "拿不到官方 sha256sum.txt，跳过校验"
     fi
-    rm -rf "/opt/nvim-linux-${arch}"
-    tar xzf "$tmpdir/$file" -C /opt || { rm -rf "$tmpdir"; return 1; }
-    ln -sf "/opt/nvim-linux-${arch}/bin/nvim" /usr/local/bin/nvim
+    $SUDO rm -rf "/opt/nvim-linux-${arch}"
+    $SUDO tar xzf "$tmpdir/$file" -C /opt || { rm -rf "$tmpdir"; return 1; }
+    $SUDO ln -sf "/opt/nvim-linux-${arch}/bin/nvim" /usr/local/bin/nvim
     rm -rf "$tmpdir"
 }
 
@@ -454,7 +492,7 @@ setup_nvim() {
 
     # prettier（格式化依赖）；失败不阻断，提示手动装
     if ! command -v prettier >/dev/null; then
-        npm install -g prettier || warn "prettier 安装失败，可稍后手动 npm install -g prettier（国内慢可换 npmmirror 源）"
+        $SUDO npm install -g prettier || warn "prettier 安装失败，可稍后手动 npm install -g prettier（国内慢可换 npmmirror 源）"
     fi
     # stylua（配置里 lua 格式化要用，原文漏装，这里补上）
     # 官方 zip 是 glibc 版：Debian/Ubuntu 直接用；Alpine（musl）先装 apk
@@ -465,7 +503,7 @@ setup_nvim() {
         if [ "$PKG" = "apk" ]; then
             # 旧版脚本装的 glibc 死包在 /usr/local/bin 会遮挡 apk 版，先清掉
             if [ -e /usr/local/bin/stylua ] && ! /usr/local/bin/stylua --version >/dev/null 2>&1; then
-                rm -f /usr/local/bin/stylua && say "已删除跑不了的旧 stylua（/usr/local/bin，glibc 版）"
+                $SUDO rm -f /usr/local/bin/stylua && say "已删除跑不了的旧 stylua（/usr/local/bin，glibc 版）"
             fi
             if pkg_install stylua && stylua --version >/dev/null 2>&1; then
                 say "stylua 已安装（apk 仓库版）"
@@ -489,7 +527,7 @@ setup_nvim() {
                     "https://github.com/JohnnyMorganz/StyLua/releases/latest/download/stylua-linux-${sarch}.zip" \
                     && (command -v unzip >/dev/null || pkg_install unzip) \
                     && unzip -oq "$stmp/stylua.zip" -d "$stmp" \
-                    && { install -m 755 "$stmp/stylua" /usr/local/bin/stylua 2>/dev/null \
+                    && { $SUDO install -m 755 "$stmp/stylua" /usr/local/bin/stylua 2>/dev/null \
                          || { mkdir -p "$TARGET_HOME/.local/bin" && install -m 755 "$stmp/stylua" "$TARGET_HOME/.local/bin/stylua"; }; } \
                     && { stylua --version >/dev/null 2>&1 || "$TARGET_HOME/.local/bin/stylua" --version >/dev/null 2>&1; }; then
                     say "stylua 已安装（官方 glibc 版）"
@@ -681,21 +719,21 @@ setup_locale() {
         apt)
             pkg_install locales || { warn "locales 安装失败，跳过语言环境配置"; return 1; }
             # 启用 zh_CN.UTF-8 与 en_US.UTF-8（已启用的 sed 无副作用）
-            sed -i 's/^# *\(zh_CN.UTF-8 UTF-8\)/\1/; s/^# *\(en_US.UTF-8 UTF-8\)/\1/' /etc/locale.gen
-            locale-gen zh_CN.UTF-8 en_US.UTF-8 >/dev/null 2>&1 || locale-gen >/dev/null 2>&1
+            $SUDO sed -i 's/^# *\(zh_CN.UTF-8 UTF-8\)/\1/; s/^# *\(en_US.UTF-8 UTF-8\)/\1/' /etc/locale.gen
+            $SUDO locale-gen zh_CN.UTF-8 en_US.UTF-8 >/dev/null 2>&1 || $SUDO locale-gen >/dev/null 2>&1
             if command -v update-locale >/dev/null 2>&1; then
-                update-locale LANG=zh_CN.UTF-8
+                $SUDO update-locale LANG=zh_CN.UTF-8
             else
-                printf 'LANG=zh_CN.UTF-8\n' > /etc/default/locale
+                printf 'LANG=zh_CN.UTF-8\n' | $SUDO tee /etc/default/locale >/dev/null
             fi
             ;;
         dnf)
             pkg_install glibc-langpack-zh || { warn "中文语言包安装失败，跳过"; return 1; }
             if command -v localectl >/dev/null 2>&1; then
-                localectl set-locale LANG=zh_CN.UTF-8 2>/dev/null \
-                    || printf 'LANG=zh_CN.UTF-8\n' > /etc/locale.conf
+                $SUDO localectl set-locale LANG=zh_CN.UTF-8 2>/dev/null \
+                    || printf 'LANG=zh_CN.UTF-8\n' | $SUDO tee /etc/locale.conf >/dev/null
             else
-                printf 'LANG=zh_CN.UTF-8\n' > /etc/locale.conf
+                printf 'LANG=zh_CN.UTF-8\n' | $SUDO tee /etc/locale.conf >/dev/null
             fi
             ;;
         apk)
