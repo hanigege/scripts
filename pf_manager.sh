@@ -918,8 +918,11 @@ f2b_enable() {
     fi
     if ! f2b_installed; then
         echo "安装 fail2ban（pkg）..."
-        env ASSUME_ALWAYS_YES=yes IGNORE_OSVERSION=yes pkg install -y fail2ban \
-            || { echo "错误：pkg 安装 fail2ban 失败。"; return 1; }
+        # 包名带 python 版本前缀（py312-fail2ban 之类），先找再装
+        pkgname="$(pkg search -q fail2ban 2>/dev/null | grep -E 'fail2ban' | head -n 1)"
+        [ -n "$pkgname" ] || pkgname="fail2ban"
+        env ASSUME_ALWAYS_YES=yes IGNORE_OSVERSION=yes pkg install -y "$pkgname" \
+            || { echo "错误：pkg 安装 $pkgname 失败。"; return 1; }
     fi
     f2b_write_jail || { echo "错误：写 $F2B_JAIL 失败。"; return 1; }
     f2b_ensure_anchor || return 1
