@@ -24,6 +24,8 @@ STATE_FILE="/etc/fw_ports.list"
 BLACKLIST_FILE="/etc/fw_blacklist.txt"
 WHITELIST_FILE="/etc/fw_whitelist.txt"
 F2B_SETTINGS="/etc/fw_fail2ban.conf"
+F2B_SERVICES="/etc/fw_fail2ban_services.conf"
+F2B_SSHD_OFF="/etc/fw_fail2ban_sshd_off"
 NFT_CONF="/etc/nftables-fw-manager.conf"
 NFT_MAIN="/etc/nftables.conf"
 MARK="# >>> fw_manager include >>>"
@@ -416,6 +418,7 @@ f2b_write_jail() {
     while read -r wip; do [ -n "$wip" ] && ignore="$ignore $wip"; done < <($SUDO cat "$WHITELIST_FILE" 2>/dev/null)
     if command -v systemctl >/dev/null 2>&1; then backend="systemd"; logpath=""
     else backend="polling"; logpath="/var/log/messages"; fi
+    sshd_enabled=true; $SUDO test -f "$F2B_SSHD_OFF" && sshd_enabled=false
     tmp_jail="$(mktemp)" || return 1
     cat > "$tmp_jail" <<EOF
 # 由 linux_firewall_manager.sh 生成，请勿手改（菜单 13 改阈值/白名单）
@@ -428,11 +431,25 @@ backend = $backend
 banaction = nftables-multiport
 
 [sshd]
-enabled = true
+enabled = $sshd_enabled
 port = $ssh_csv
 filter = sshd[mode=aggressive]
 EOF
     [ -n "$logpath" ] && echo "logpath = $logpath" >> "$tmp_jail"
+    if $SUDO test -f "$F2B_SERVICES"; then
+        while IFS='|' read -r j_name j_filter j_log j_ports; do
+            [ -n "$j_name" ] || continue
+            cat >> "$tmp_jail" <<EOF2
+
+[$j_name]
+enabled = true
+port = $j_ports
+filter = $j_filter
+backend = polling
+logpath = $j_log
+EOF2
+        done < <($SUDO cat "$F2B_SERVICES")
+    fi
     $SUDO mkdir -p "$(dirname "$F2B_JAIL")"
     $SUDO install -m 644 "$tmp_jail" "$F2B_JAIL" && rm -f "$tmp_jail"
 }
@@ -539,6 +556,242 @@ whitelist_remove() {
     whitelist_apply
     echo "已移出白名单：$ip"
 }
+# 添加受保护服务：services 文件 + nft 放行端口 + 重写 jail + 重启
+f2b_add_service_entry() {
+    svc_name="$1"; svc_filter="$2"; svc_log="$3"; svc_ports="$4"
+    case "$svc_name" in *[!a-zA-Z0-9_-]*|"") echo "错误：服务名只能用字母数字-_。"; return 1;; esac
+    case "$svc_filter" in *[!a-zA-Z0-9_.-]*|"") echo "错误：过滤器名不合法。"; return 1;; esac
+    case "$svc_log" in /*) ;; *) echo "错误：日志路径要写绝对路径。"; return 1;; esac
+    $SUDO touch "$F2B_SERVICES" 2>/dev/null || { echo "错误：写不了 $F2B_SERVICES。"; return 1; }
+    if $SUDO grep -q "^${svc_name}|" "$F2B_SERVICES"; then
+        echo "服务 $svc_name 已在保护名单里，先用菜单 13-10 移除再添加。"; return 1
+    fi
+    if ! $SUDO test -f "$svc_log"; then
+        $SUDO mkdir -p "$(dirname "$svc_log")" && $SUDO touch "$svc_log" \
+            && echo "提示：日志 $svc_log 还不存在，已建空文件占位；确认服务确实往这里写日志，否则保护不生效。"
+    fi
+    printf '%s|%s|%s|%s\n' "$svc_name" "$svc_filter" "$svc_log" "$svc_ports" | $SUDO tee -a "$F2B_SERVICES" >/dev/null
+    $SUDO chmod 600 "$F2B_SERVICES"
+    ensure_base_files || return 1
+    candidate="$(mktemp)"; $SUDO cat "$STATE_FILE" > "$candidate"
+    oldifs="$IFS"; IFS=','
+    for one_port in $svc_ports; do
+        grep -qx "tcp $one_port " "$candidate" || grep -qx "tcp $one_port" "$candidate" \
+            || echo "tcp $one_port " >> "$candidate"
+    done
+    IFS="$oldifs"
+    if ! apply_rules "$candidate" no; then rm -f "$candidate"; echo "错误：放行端口失败，服务已记录，修好后菜单 12 重新应用。"; return 1; fi
+    rm -f "$candidate"
+    f2b_write_jail || { echo "错误：写 jail 失败。"; return 1; }
+    if f2b_running; then
+        svc_restart fail2ban >/dev/null 2>&1 || { echo "错误：fail2ban 重启失败（多半是过滤器名或日志路径不对）。"; return 1; }
+        sleep 2
+        if $SUDO fail2ban-client status "$svc_name" >/dev/null 2>&1; then
+            echo "已添加受保护服务 $svc_name：端口 $svc_ports 已放行，失败登录将被封禁（阈值同 SSH）。"
+        else
+            echo "警告：jail $svc_name 未生效，查 fail2ban 日志。"
+        fi
+    else
+        echo "已记录受保护服务 $svc_name 并放行端口 $svc_ports；fail2ban 未运行，菜单 13-1 启用后一并生效。"
+    fi
+}
+
+# Web 登录保护：nginx/apache 文件、Caddy JSON、Docker 容器日志
+f2b_write_caddy_filter() {
+    fdir="$(dirname "$F2B_JAIL")/filter.d"
+    $SUDO mkdir -p "$fdir" || return 1
+    cat <<'EOF' | $SUDO tee "$fdir/caddy-auth.local" >/dev/null
+# 由 linux_firewall_manager.sh 生成：Caddy JSON 访问日志 401/403
+[Definition]
+failregex = ^.*"remote_ip":"<HOST>".*"status":(?:401|403)\b
+            ^.*"status":(?:401|403)\b.*"remote_ip":"<HOST>"
+            ^.*"client_ip":"<HOST>".*"status":(?:401|403)\b
+            ^.*"status":(?:401|403)\b.*"client_ip":"<HOST>"
+ignoreregex =
+EOF
+}
+
+f2b_write_docker_filter() {
+    fdir="$(dirname "$F2B_JAIL")/filter.d"
+    $SUDO mkdir -p "$fdir" || return 1
+    cat <<'EOF' | $SUDO tee "$fdir/docker-web.local" >/dev/null
+# 由 linux_firewall_manager.sh 生成：Docker json-file 日志里的 Web 401/403
+# 覆盖 nginx/apache access 格式与 Caddy JSON（转义形态）
+[Definition]
+failregex = ^\{"log":"<HOST> - .*?\\" (?:401|403) 
+            ^.*\\"remote_ip\\":\\"<HOST>\\".*\\"status\\":(?:401|403)\b
+            ^.*\\"status\\":(?:401|403)\b.*\\"remote_ip\\":\\"<HOST>\\"
+ignoreregex =
+EOF
+}
+
+f2b_probe_log() {
+    for cand in "$@"; do
+        $SUDO test -f "$cand" && { echo "$cand"; return 0; }
+    done
+    return 1
+}
+
+f2b_add_web_docker() {
+    if ! command -v docker >/dev/null 2>&1; then
+        echo "没探到 docker 命令。容器日志保护需要宿主机能跑 docker，先确认 Docker 已装。"
+        return 1
+    fi
+    echo "运行中的容器："
+    $SUDO docker ps --format '  {{.Names}}  {{.Image}}' 2>/dev/null || { echo "docker ps 失败，确认 Docker 服务在跑且当前用户有权限（脚本会用 sudo）。"; return 1; }
+    printf "输入提供网页服务的容器名: "
+    read -r cname || return 0
+    [ -n "$cname" ] || { echo "已取消。"; return 0; }
+    logpath="$($SUDO docker inspect -f '{{.LogPath}}' "$cname" 2>/dev/null)"
+    if [ -z "$logpath" ] || ! $SUDO test -f "$logpath"; then
+        echo "没探到容器 $cname 的日志文件（LogPath=$logpath）。"
+        echo "容器日志驱动不是 json-file 时 fail2ban 读不到；在 compose 里给服务加 logging: driver: json-file 后重建容器再来。"
+        return 1
+    fi
+    echo "探到容器日志：$logpath"
+    printf "对外端口（多个逗号分隔，默认 80,443）: "
+    read -r wports || return 0
+    [ -n "$wports" ] || wports="80,443"
+    f2b_write_docker_filter || { echo "错误：写 Docker 过滤器失败。"; return 1; }
+    f2b_add_service_entry "docker-$cname" docker-web "$logpath" "$wports"
+}
+
+f2b_add_web() {
+    echo "Web 服务的日志来源："
+    echo "1. nginx 文件日志"
+    echo "2. Apache 文件日志"
+    echo "3. Caddy（JSON 访问日志文件）"
+    echo "4. Docker 容器日志（容器里跑的 nginx/Apache/Caddy）"
+    echo "0. 取消"
+    printf "请选择 [0-4]: "; read -r w || return 0
+    case "$w" in
+        1)
+            log="$(f2b_probe_log /var/log/nginx/error.log)" || {
+                echo "没探到 nginx 错误日志。先确认 nginx 已装且 error_log 已开，开好再来添加，不假装成功。"
+                return 1
+            }
+            echo "探到日志：$log"
+            f2b_add_service_entry nginx-http-auth nginx-http-auth "$log" 80,443 ;;
+        2)
+            log="$(f2b_probe_log /var/log/apache2/error.log /var/log/httpd/error_log)" || {
+                echo "没探到 Apache 错误日志。先确认 Apache 已装且 ErrorLog 已开，开好再来添加。"
+                return 1
+            }
+            echo "探到日志：$log"
+            f2b_add_service_entry apache-auth apache-auth "$log" 80,443 ;;
+        3)
+            log="$(f2b_probe_log /var/log/caddy/access.log /var/log/caddy.log)" || {
+                echo "没探到 Caddy 访问日志文件。Caddy 默认日志打到 stdout/journal，fail2ban 文件读法读不到。"
+                echo "在 Caddyfile 站点块里加文件日志后 reload，再回来添加："
+                echo "    log {"
+                echo "        output file /var/log/caddy/access.log"
+                echo "        format json"
+                echo "    }"
+                return 1
+            }
+            echo "探到日志：$log"
+            f2b_write_caddy_filter || { echo "错误：写 Caddy 过滤器失败。"; return 1; }
+            f2b_add_service_entry caddy-auth caddy-auth "$log" 80,443 ;;
+        4) f2b_add_web_docker ;;
+        0) return 0 ;;
+        *) echo "无效选项。" ;;
+    esac
+}
+
+f2b_add_service() {
+    echo "选择要加 fail2ban 保护的服务（自动放行端口+写 jail）："
+    echo "1. FTP（vsftpd，端口 21）"
+    echo "2. FTP（pure-ftpd，端口 21）"
+    echo "3. 邮件 Postfix（端口 25,587）"
+    echo "4. 邮件 Dovecot（端口 143,993,110,995）"
+    echo "5. Web 登录（nginx/Apache/Caddy/Docker，按日志来源选）"
+    echo "6. 自定义（jail 名+过滤器+日志路径+端口）"
+    echo "7. SSH（恢复默认保护，之前移除过才需要）"
+    echo "0. 取消"
+    printf "请选择 [0-7]: "; read -r pick || return 0
+    case "$pick" in
+        1) echo "提示：vsftpd 需在 vsftpd.conf 开 xferlog_enable=YES 并确认日志路径。"
+           f2b_add_service_entry vsftpd vsftpd /var/log/vsftpd.log 21 ;;
+        2) f2b_add_service_entry pure-ftpd pure-ftpd /var/log/pureftpd.log 21 ;;
+        3) f2b_add_service_entry postfix postfix /var/log/mail.log 25,587 ;;
+        4) f2b_add_service_entry dovecot dovecot /var/log/mail.log 143,993,110,995 ;;
+        5) f2b_add_web ;;
+        6)
+            printf "jail 名（如 myftp）: "; read -r c_name || return 0
+            printf "过滤器名（fail2ban 自带，如 vsftpd）: "; read -r c_filter || return 0
+            printf "日志绝对路径: "; read -r c_log || return 0
+            printf "端口（多个逗号分隔，如 21,2121）: "; read -r c_ports || return 0
+            f2b_add_service_entry "$c_name" "$c_filter" "$c_log" "$c_ports" ;;
+        7)
+            if $SUDO test -f "$F2B_SSHD_OFF"; then
+                $SUDO rm -f "$F2B_SSHD_OFF"; f2b_write_jail
+                if f2b_running; then svc_restart fail2ban >/dev/null 2>&1; fi
+                echo "SSH 默认保护已恢复。"
+            else
+                echo "SSH 默认保护本来就开着，不用恢复。"
+            fi ;;
+        0) return 0 ;;
+        *) echo "无效选项。" ;;
+    esac
+    echo "注意：FTP 被动模式的数据端口段也要在主菜单 3 开放，fail2ban 只封登录端口。"
+}
+
+f2b_remove_service() {
+    echo "当前受保护服务："
+    if $SUDO test -f "$F2B_SSHD_OFF"; then
+        echo " 1. sshd（默认保护，已移除）"
+    else
+        echo " 1. sshd（默认保护，生效中）"
+    fi
+    svc_count=0
+    if $SUDO test -s "$F2B_SERVICES"; then
+        while IFS='|' read -r l_name l_filter l_log l_ports; do
+            [ -n "$l_name" ] || continue
+            svc_count=$((svc_count + 1))
+            echo " $((svc_count + 1)). $l_name（端口 $l_ports）"
+        done < <($SUDO cat "$F2B_SERVICES")
+    fi
+    printf "输入要移除保护的序号（0 取消）: "; read -r idx || return 0
+    case "$idx" in ''|*[!0-9]*|0) echo "已取消。"; return 0;; esac
+    if [ "$idx" = "1" ]; then
+        if $SUDO test -f "$F2B_SSHD_OFF"; then echo "SSH 保护已经移除了，恢复走菜单 13-9 选 7。"; return 0; fi
+        echo "警告：移除后 SSH 不再有 fail2ban 防爆破保护，只剩速率限制和手动黑名单。"
+        confirm "确定移除 SSH 的 fail2ban 保护？" || { echo "已取消。"; return 0; }
+        printf "再确认一次，输入 yes 才执行: "; read -r sure || return 0
+        [ "$sure" = "yes" ] || { echo "已取消。"; return 0; }
+        $SUDO touch "$F2B_SSHD_OFF" && $SUDO chmod 600 "$F2B_SSHD_OFF"
+        f2b_write_jail
+        if f2b_running; then svc_restart fail2ban >/dev/null 2>&1; fi
+        echo "SSH 的 fail2ban 保护已移除（SSH 端口放行保留，那是登录通道不能关；恢复走菜单 13-9 选 7）。"
+        return 0
+    fi
+    line_no=$((idx - 1))
+    svc_line="$($SUDO sed -n "${line_no}p" "$F2B_SERVICES" 2>/dev/null)"
+    [ -n "$svc_line" ] || { echo "序号不对。"; return 1; }
+    svc_name="$(echo "$svc_line" | cut -d'|' -f1)"
+    svc_ports="$(echo "$svc_line" | cut -d'|' -f4)"
+    confirm "移除 $svc_name 的 fail2ban 保护？" || { echo "已取消。"; return 0; }
+    $SUDO sed -i "${line_no}d" "$F2B_SERVICES"
+    f2b_write_jail
+    if f2b_running; then svc_restart fail2ban >/dev/null 2>&1; fi
+    echo "已移除 $svc_name 的保护。"
+    if confirm "一并关闭放行的端口 $svc_ports（服务将无法从外部访问，带 120 秒回滚确认）？"; then
+        ensure_base_files || return 1
+        candidate="$(mktemp)"; $SUDO cat "$STATE_FILE" > "$candidate"
+        oldifs="$IFS"; IFS=','
+        for one_port in $svc_ports; do
+            grep -vx "tcp $one_port " "$candidate" | grep -vx "tcp $one_port" > "$candidate.tmp" || true
+            mv "$candidate.tmp" "$candidate"
+        done
+        IFS="$oldifs"
+        apply_rules "$candidate" yes && echo "端口 $svc_ports 已关闭。"
+        rm -f "$candidate"
+    else
+        echo "端口 $svc_ports 放行保留，需要关去主菜单 4。"
+    fi
+}
+
+
 fail2ban_menu() {
     while :; do
         echo ""; echo "--- fail2ban / 白名单 ---"
@@ -552,12 +805,14 @@ fail2ban_menu() {
         echo "6. 白名单：添加 IP"
         echo "7. 白名单：查看/移出 IP"
         echo "8. 卸载 fail2ban"
+        echo "9. 添加受保护服务（FTP/邮件/Web/自定义）"
+        echo "10. 移除受保护服务"
         echo "0. 返回主菜单"
-        printf "请选择 [0-8]: "; read -r sub || return 0
+        printf "请选择 [0-10]: "; read -r sub || return 0
         case "$sub" in
             1) f2b_enable ;; 2) f2b_disable ;; 3) f2b_status ;; 4) f2b_unban ;;
             5) f2b_settings_menu ;; 6) whitelist_add ;; 7) whitelist_remove ;;
-            8) f2b_uninstall ;; 0) return 0 ;; *) echo "无效选项。" ;;
+            8) f2b_uninstall ;; 9) f2b_add_service ;; 10) f2b_remove_service ;; 0) return 0 ;; *) echo "无效选项。" ;;
         esac
     done
 }
