@@ -34,6 +34,7 @@ BLACKLIST_FILE="/etc/pf_blacklist.txt"
 WHITELIST_FILE="/etc/pf_whitelist.txt"
 F2B_SETTINGS="/etc/pf_fail2ban.conf"
 F2B_SERVICES="/etc/pf_fail2ban_services.conf"
+F2B_SSHD_OFF="/etc/pf_fail2ban_sshd_off"
 F2B_JAIL="/usr/local/etc/fail2ban/jail.local"
 F2B_MARK_BEGIN="# >>> pf_manager fail2ban anchor >>>"
 F2B_MARK_END="# <<< pf_manager fail2ban anchor <<<"
@@ -876,6 +877,7 @@ f2b_write_jail() {
     while read -r wip; do
         [ -n "$wip" ] && ignore="$ignore $wip"
     done < "$WHITELIST_FILE"
+    sshd_enabled=true; [ -f "$F2B_SSHD_OFF" ] && sshd_enabled=false
     mkdir -p "$(dirname "$F2B_JAIL")" || return 1
     cat > "$F2B_JAIL" <<EOF
 # 由 pf_manager.sh 生成，请勿手改（改阈值/白名单请用脚本菜单 13）
@@ -887,7 +889,7 @@ maxretry = $F2B_MAXRETRY
 backend = polling
 
 [sshd]
-enabled = true
+enabled = $sshd_enabled
 port = $ssh_csv
 filter = sshd[mode=aggressive]
 logpath = /var/log/auth.log
@@ -1140,8 +1142,9 @@ f2b_add_service() {
     echo "5. Web 登录 Apache（端口 80,443）"
     echo "6. Web 登录 nginx（端口 80,443）"
     echo "7. 自定义（jail 名+过滤器+日志路径+端口）"
+    echo "8. SSH（恢复默认保护，之前移除过才需要）"
     echo "0. 取消"
-    printf "请选择 [0-7]: "
+    printf "请选择 [0-8]: "
     read -r pick || return 0
     case "$pick" in
         1) echo "提示：vsftpd 需在 vsftpd.conf 开 xferlog_enable=YES 并确认日志路径。"
@@ -1157,6 +1160,14 @@ f2b_add_service() {
             printf "日志绝对路径: "; read -r c_log || return 0
             printf "端口（多个逗号分隔，如 21,2121）: "; read -r c_ports || return 0
             f2b_add_service_entry "$c_name" "$c_filter" "$c_log" "$c_ports" ;;
+        8)
+            if [ -f "$F2B_SSHD_OFF" ]; then
+                rm -f "$F2B_SSHD_OFF"; f2b_write_jail
+                if f2b_running; then service fail2ban restart >/dev/null 2>&1; fi
+                echo "SSH 默认保护已恢复。"
+            else
+                echo "SSH 默认保护本来就开着，不用恢复。"
+            fi ;;
         0) return 0 ;;
         *) echo "无效选项。" ;;
     esac
@@ -1164,19 +1175,62 @@ f2b_add_service() {
 }
 
 f2b_remove_service() {
-    [ -f "$F2B_SERVICES" ] && [ -s "$F2B_SERVICES" ] || { echo "没有附加受保护服务（SSH 是默认保护，不在此列）。"; return 0; }
-    echo "当前附加受保护服务："
-    nl -ba "$F2B_SERVICES"
-    printf "输入要移除的序号（0 取消）: "
+    echo "当前受保护服务："
+    if [ -f "$F2B_SSHD_OFF" ]; then
+        echo " 1. sshd（默认保护，已移除）"
+    else
+        echo " 1. sshd（默认保护，生效中）"
+    fi
+    svc_count=0
+    if [ -f "$F2B_SERVICES" ] && [ -s "$F2B_SERVICES" ]; then
+        while IFS='|' read -r l_name l_filter l_log l_ports; do
+            [ -n "$l_name" ] || continue
+            svc_count=$((svc_count + 1))
+            echo " $((svc_count + 1)). $l_name（端口 $l_ports）"
+        done < "$F2B_SERVICES"
+    fi
+    printf "输入要移除保护的序号（0 取消）: "
     read -r idx || return 0
     case "$idx" in ''|*[!0-9]*|0) echo "已取消。"; return 0;; esac
-    svc_name="$(sed -n "${idx}p" "$F2B_SERVICES" | cut -d'|' -f1)"
-    [ -n "$svc_name" ] || { echo "序号不对。"; return 1; }
-    confirm "移除 $svc_name 的 fail2ban 保护（pf 端口放行保留，需要关端口去主菜单 4）？" || { echo "已取消。"; return 0; }
-    sed -i '' "${idx}d" "$F2B_SERVICES"
+    if [ "$idx" = "1" ]; then
+        [ -f "$F2B_SSHD_OFF" ] && { echo "SSH 保护已经移除了，恢复走菜单 13-9 选 8。"; return 0; }
+        echo "警告：移除后 SSH 不再有 fail2ban 防爆破保护，只剩 pf 速率限制和手动黑名单。"
+        confirm "确定移除 SSH 的 fail2ban 保护？" || { echo "已取消。"; return 0; }
+        printf "再确认一次，输入 yes 才执行: "
+        read -r sure || return 0
+        [ "$sure" = "yes" ] || { echo "已取消。"; return 0; }
+        touch "$F2B_SSHD_OFF" && chmod 600 "$F2B_SSHD_OFF"
+        f2b_write_jail
+        if f2b_running; then service fail2ban restart >/dev/null 2>&1; fi
+        echo "SSH 的 fail2ban 保护已移除（SSH 端口放行保留，那是登录通道不能关；恢复走菜单 13-9 选 8）。"
+        return 0
+    fi
+    line_no=$((idx - 1))
+    svc_line="$(sed -n "${line_no}p" "$F2B_SERVICES" 2>/dev/null)"
+    [ -n "$svc_line" ] || { echo "序号不对。"; return 1; }
+    svc_name="$(echo "$svc_line" | cut -d'|' -f1)"
+    svc_ports="$(echo "$svc_line" | cut -d'|' -f4)"
+    confirm "移除 $svc_name 的 fail2ban 保护？" || { echo "已取消。"; return 0; }
+    sed -i '' "${line_no}d" "$F2B_SERVICES"
     f2b_write_jail
-    if f2b_running; then service fail2ban restart >/dev/null 2>&1 && echo "已移除 $svc_name，fail2ban 已重启。"; fi
+    if f2b_running; then service fail2ban restart >/dev/null 2>&1; fi
+    echo "已移除 $svc_name 的保护。"
+    if confirm "一并关闭 pf 放行的端口 $svc_ports（服务将无法从外部访问，带 120 秒回滚确认）？"; then
+        ensure_base_files || return 1
+        candidate="${STATE_FILE}.candidate.$$"
+        cp "$STATE_FILE" "$candidate"
+        oldifs="$IFS"; IFS=','
+        for one_port in $svc_ports; do
+            grep -vx "tcp $one_port " "$candidate" | grep -vx "tcp $one_port" > "$candidate.tmp" || true
+            mv "$candidate.tmp" "$candidate"
+        done
+        IFS="$oldifs"
+        apply_rules "$candidate" yes && echo "端口 $svc_ports 已关闭。" || rm -f "$candidate"
+    else
+        echo "端口 $svc_ports 放行保留，需要关去主菜单 4。"
+    fi
 }
+
 
 fail2ban_menu() {
     while :; do

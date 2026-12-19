@@ -25,6 +25,7 @@ BLACKLIST_FILE="/etc/fw_blacklist.txt"
 WHITELIST_FILE="/etc/fw_whitelist.txt"
 F2B_SETTINGS="/etc/fw_fail2ban.conf"
 F2B_SERVICES="/etc/fw_fail2ban_services.conf"
+F2B_SSHD_OFF="/etc/fw_fail2ban_sshd_off"
 NFT_CONF="/etc/nftables-fw-manager.conf"
 NFT_MAIN="/etc/nftables.conf"
 MARK="# >>> fw_manager include >>>"
@@ -417,6 +418,7 @@ f2b_write_jail() {
     while read -r wip; do [ -n "$wip" ] && ignore="$ignore $wip"; done < <($SUDO cat "$WHITELIST_FILE" 2>/dev/null)
     if command -v systemctl >/dev/null 2>&1; then backend="systemd"; logpath=""
     else backend="polling"; logpath="/var/log/messages"; fi
+    sshd_enabled=true; $SUDO test -f "$F2B_SSHD_OFF" && sshd_enabled=false
     tmp_jail="$(mktemp)" || return 1
     cat > "$tmp_jail" <<EOF
 # 由 linux_firewall_manager.sh 生成，请勿手改（菜单 13 改阈值/白名单）
@@ -429,7 +431,7 @@ backend = $backend
 banaction = nftables-multiport
 
 [sshd]
-enabled = true
+enabled = $sshd_enabled
 port = $ssh_csv
 filter = sshd[mode=aggressive]
 EOF
@@ -603,8 +605,9 @@ f2b_add_service() {
     echo "5. Web 登录 Apache（端口 80,443）"
     echo "6. Web 登录 nginx（端口 80,443）"
     echo "7. 自定义（jail 名+过滤器+日志路径+端口）"
+    echo "8. SSH（恢复默认保护，之前移除过才需要）"
     echo "0. 取消"
-    printf "请选择 [0-7]: "; read -r pick || return 0
+    printf "请选择 [0-8]: "; read -r pick || return 0
     case "$pick" in
         1) echo "提示：vsftpd 需在 vsftpd.conf 开 xferlog_enable=YES 并确认日志路径。"
            f2b_add_service_entry vsftpd vsftpd /var/log/vsftpd.log 21 ;;
@@ -619,6 +622,14 @@ f2b_add_service() {
             printf "日志绝对路径: "; read -r c_log || return 0
             printf "端口（多个逗号分隔，如 21,2121）: "; read -r c_ports || return 0
             f2b_add_service_entry "$c_name" "$c_filter" "$c_log" "$c_ports" ;;
+        8)
+            if $SUDO test -f "$F2B_SSHD_OFF"; then
+                $SUDO rm -f "$F2B_SSHD_OFF"; f2b_write_jail
+                if f2b_running; then svc_restart fail2ban >/dev/null 2>&1; fi
+                echo "SSH 默认保护已恢复。"
+            else
+                echo "SSH 默认保护本来就开着，不用恢复。"
+            fi ;;
         0) return 0 ;;
         *) echo "无效选项。" ;;
     esac
@@ -626,18 +637,60 @@ f2b_add_service() {
 }
 
 f2b_remove_service() {
-    if ! $SUDO test -s "$F2B_SERVICES"; then echo "没有附加受保护服务（SSH 是默认保护，不在此列）。"; return 0; fi
-    echo "当前附加受保护服务："
-    $SUDO nl -ba "$F2B_SERVICES"
-    printf "输入要移除的序号（0 取消）: "; read -r idx || return 0
+    echo "当前受保护服务："
+    if $SUDO test -f "$F2B_SSHD_OFF"; then
+        echo " 1. sshd（默认保护，已移除）"
+    else
+        echo " 1. sshd（默认保护，生效中）"
+    fi
+    svc_count=0
+    if $SUDO test -s "$F2B_SERVICES"; then
+        while IFS='|' read -r l_name l_filter l_log l_ports; do
+            [ -n "$l_name" ] || continue
+            svc_count=$((svc_count + 1))
+            echo " $((svc_count + 1)). $l_name（端口 $l_ports）"
+        done < <($SUDO cat "$F2B_SERVICES")
+    fi
+    printf "输入要移除保护的序号（0 取消）: "; read -r idx || return 0
     case "$idx" in ''|*[!0-9]*|0) echo "已取消。"; return 0;; esac
-    svc_name="$($SUDO sed -n "${idx}p" "$F2B_SERVICES" | cut -d'|' -f1)"
-    [ -n "$svc_name" ] || { echo "序号不对。"; return 1; }
-    confirm "移除 $svc_name 的 fail2ban 保护（端口放行保留，需要关端口去主菜单 4）？" || { echo "已取消。"; return 0; }
-    $SUDO sed -i "${idx}d" "$F2B_SERVICES"
+    if [ "$idx" = "1" ]; then
+        if $SUDO test -f "$F2B_SSHD_OFF"; then echo "SSH 保护已经移除了，恢复走菜单 13-9 选 8。"; return 0; fi
+        echo "警告：移除后 SSH 不再有 fail2ban 防爆破保护，只剩速率限制和手动黑名单。"
+        confirm "确定移除 SSH 的 fail2ban 保护？" || { echo "已取消。"; return 0; }
+        printf "再确认一次，输入 yes 才执行: "; read -r sure || return 0
+        [ "$sure" = "yes" ] || { echo "已取消。"; return 0; }
+        $SUDO touch "$F2B_SSHD_OFF" && $SUDO chmod 600 "$F2B_SSHD_OFF"
+        f2b_write_jail
+        if f2b_running; then svc_restart fail2ban >/dev/null 2>&1; fi
+        echo "SSH 的 fail2ban 保护已移除（SSH 端口放行保留，那是登录通道不能关；恢复走菜单 13-9 选 8）。"
+        return 0
+    fi
+    line_no=$((idx - 1))
+    svc_line="$($SUDO sed -n "${line_no}p" "$F2B_SERVICES" 2>/dev/null)"
+    [ -n "$svc_line" ] || { echo "序号不对。"; return 1; }
+    svc_name="$(echo "$svc_line" | cut -d'|' -f1)"
+    svc_ports="$(echo "$svc_line" | cut -d'|' -f4)"
+    confirm "移除 $svc_name 的 fail2ban 保护？" || { echo "已取消。"; return 0; }
+    $SUDO sed -i "${line_no}d" "$F2B_SERVICES"
     f2b_write_jail
-    if f2b_running; then svc_restart fail2ban >/dev/null 2>&1 && echo "已移除 $svc_name，fail2ban 已重启。"; fi
+    if f2b_running; then svc_restart fail2ban >/dev/null 2>&1; fi
+    echo "已移除 $svc_name 的保护。"
+    if confirm "一并关闭放行的端口 $svc_ports（服务将无法从外部访问，带 120 秒回滚确认）？"; then
+        ensure_base_files || return 1
+        candidate="$(mktemp)"; $SUDO cat "$STATE_FILE" > "$candidate"
+        oldifs="$IFS"; IFS=','
+        for one_port in $svc_ports; do
+            grep -vx "tcp $one_port " "$candidate" | grep -vx "tcp $one_port" > "$candidate.tmp" || true
+            mv "$candidate.tmp" "$candidate"
+        done
+        IFS="$oldifs"
+        apply_rules "$candidate" yes && echo "端口 $svc_ports 已关闭。"
+        rm -f "$candidate"
+    else
+        echo "端口 $svc_ports 放行保留，需要关去主菜单 4。"
+    fi
 }
+
 
 fail2ban_menu() {
     while :; do
