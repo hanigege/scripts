@@ -888,7 +888,7 @@ backend = polling
 [sshd]
 enabled = true
 port = $ssh_csv
-filter = sshd
+filter = sshd[mode=aggressive]
 logpath = /var/log/auth.log
 action = pf
 EOF
