@@ -131,7 +131,7 @@ bind-key -T copy-mode-vi y send-keys -X copy-selection-and-cancel
 set -s set-clipboard on
 
 # 颜色与转义支持
-set -g default-terminal "$term"
+set -g default-terminal "$_term"
 set-option -ga terminal-overrides ",xterm-256color:Tc"
 
 # Ctrl+a 后按 r 重读配置
@@ -143,7 +143,9 @@ set -g prefix C-a
 bind C-a send-prefix
 bind C-l send-keys C-l \; clear-history \; display-message "Screen and scrollback buffer cleared!"
 TMUXEOF
-    tmux -V
+    if tmux -V >/dev/null 2>&1; then tmux -V; else
+        warn "tmux 装上了但跑不起来（多半是 pkg 包比系统新，如 15.0 系统装到 15.1 的包），请先 freebsd-update 升级系统再用"
+    fi
     say "tmux 配置已写入 $_conf（前缀键 Ctrl+a）"
 
     # Neovim 配置（与 Linux 版同一份 init.lua）
@@ -304,7 +306,7 @@ LUAEOF
         chown "$_user" "$_conf" 2>/dev/null || true
         chown -R "$_user" "$_home/.config" 2>/dev/null || true
     fi
-    nvim --version | head -1
+    nvim --version 2>/dev/null | head -1 || warn "nvim 跑不起来（多半是 pkg 包比系统新），请先 freebsd-update 升级系统"
     say "同步 Neovim 插件（首次需要联网拉 GitHub）..."
     if [ "$(id -u)" -eq 0 ] && [ "$_user" != "root" ]; then
         su - "$_user" -c 'nvim --headless "+Lazy! sync" +qa' || warn "插件同步未完成，首次打开 nvim 时会自动继续，或手动 :Lazy sync"
