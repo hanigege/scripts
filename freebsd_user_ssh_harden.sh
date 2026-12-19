@@ -101,9 +101,9 @@ setup_tmux_nvim() {
     [ -n "$_home" ] || { err "取不到 $_user 的家目录"; return 1; }
 
     say "安装 tmux / Neovim 及格式化依赖（pkg）..."
-    $SUDO pkg install -y tmux neovim git node npm jq || { err "pkg 安装失败"; return 1; }
+    $SUDO env ASSUME_ALWAYS_YES=yes IGNORE_OSVERSION=yes pkg install -y tmux neovim git node npm jq || { err "pkg 安装失败"; return 1; }
     command -v prettier >/dev/null 2>&1 || $SUDO npm install -g prettier || warn "prettier 安装失败，可稍后手动 npm install -g prettier"
-    command -v stylua >/dev/null 2>&1 || $SUDO pkg install -y stylua 2>/dev/null || warn "stylua 未装上（仓库可能没有），Lua 格式化暂不可用"
+    command -v stylua >/dev/null 2>&1 || $SUDO env ASSUME_ALWAYS_YES=yes IGNORE_OSVERSION=yes pkg install -y stylua 2>/dev/null || warn "stylua 未装上（仓库可能没有），Lua 格式化暂不可用"
 
     # tmux 配置（与 Linux 版 server_setup.sh 同一份）
     _conf="$_home/.tmux.conf"
