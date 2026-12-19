@@ -457,38 +457,48 @@ setup_nvim() {
         npm install -g prettier || warn "prettier 安装失败，可稍后手动 npm install -g prettier（国内慢可换 npmmirror 源）"
     fi
     # stylua（配置里 lua 格式化要用，原文漏装，这里补上）
-    # 注意：官方 zip 是 glibc 版，Alpine（musl）跑不了，须走 apk 仓库版；
-    # 判断装没装好以能实际运行为准，不能只看文件存在
+    # 官方 zip 是 glibc 版：Debian/Ubuntu 直接用；Alpine（musl）先装 apk
+    # 仓库版（原生最稳），仓库没有/装不上再走 glibc 版+gcompat 兼容层兜底。
+    # 判断装没装好以能实际运行为准，不能只看文件存在。
     if ! stylua --version >/dev/null 2>&1; then
-      if [ "$PKG" = "apk" ]; then
-        if pkg_install stylua && stylua --version >/dev/null 2>&1; then
-            say "stylua 已安装（apk 仓库版）"
-        else
-            warn "stylua 安装失败，lua 文件格式化将不可用，其余不受影响"
-        fi
-      else
-        local sarch
-        case "$(uname -m)" in
-            x86_64|amd64) sarch="x86_64" ;;
-            aarch64|arm64) sarch="aarch64" ;;
-            *) sarch="" ;;
-        esac
-        if [ -n "$sarch" ]; then
-            local stmp; stmp="$(mktemp -d)"
-            if curl -fsSL -o "$stmp/stylua.zip" \
-                "https://github.com/JohnnyMorganz/StyLua/releases/latest/download/stylua-linux-${sarch}.zip" \
-                && (command -v unzip >/dev/null || pkg_install unzip) \
-                && unzip -oq "$stmp/stylua.zip" -d "$stmp" \
-                && { install -m 755 "$stmp/stylua" /usr/local/bin/stylua 2>/dev/null \
-                     || { mkdir -p "$TARGET_HOME/.local/bin" && install -m 755 "$stmp/stylua" "$TARGET_HOME/.local/bin/stylua"; }; } \
-                && { stylua --version >/dev/null 2>&1 || "$TARGET_HOME/.local/bin/stylua" --version >/dev/null 2>&1; }; then
-                say "stylua 已安装"
-            else
-                warn "stylua 安装失败或装上跑不了，lua 文件格式化将不可用，其余不受影响"
+        local stylua_ok=0
+        if [ "$PKG" = "apk" ]; then
+            # 旧版脚本装的 glibc 死包在 /usr/local/bin 会遮挡 apk 版，先清掉
+            if [ -e /usr/local/bin/stylua ] && ! /usr/local/bin/stylua --version >/dev/null 2>&1; then
+                rm -f /usr/local/bin/stylua && say "已删除跑不了的旧 stylua（/usr/local/bin，glibc 版）"
             fi
-            rm -rf "$stmp"
+            if pkg_install stylua && stylua --version >/dev/null 2>&1; then
+                say "stylua 已安装（apk 仓库版）"
+                stylua_ok=1
+            else
+                warn "apk 仓库版 stylua 不可用，改走官方 glibc 版兜底"
+            fi
         fi
-      fi
+        if [ "$stylua_ok" -eq 0 ]; then
+            # Alpine 上跑 glibc 二进制需要 gcompat 兼容层
+            if [ "$PKG" = "apk" ]; then pkg_install gcompat || true; fi
+            local sarch
+            case "$(uname -m)" in
+                x86_64|amd64) sarch="x86_64" ;;
+                aarch64|arm64) sarch="aarch64" ;;
+                *) sarch="" ;;
+            esac
+            if [ -n "$sarch" ]; then
+                local stmp; stmp="$(mktemp -d)"
+                if curl -fsSL -o "$stmp/stylua.zip" \
+                    "https://github.com/JohnnyMorganz/StyLua/releases/latest/download/stylua-linux-${sarch}.zip" \
+                    && (command -v unzip >/dev/null || pkg_install unzip) \
+                    && unzip -oq "$stmp/stylua.zip" -d "$stmp" \
+                    && { install -m 755 "$stmp/stylua" /usr/local/bin/stylua 2>/dev/null \
+                         || { mkdir -p "$TARGET_HOME/.local/bin" && install -m 755 "$stmp/stylua" "$TARGET_HOME/.local/bin/stylua"; }; } \
+                    && { stylua --version >/dev/null 2>&1 || "$TARGET_HOME/.local/bin/stylua" --version >/dev/null 2>&1; }; then
+                    say "stylua 已安装（官方 glibc 版）"
+                    stylua_ok=1
+                fi
+                rm -rf "$stmp"
+            fi
+        fi
+        [ "$stylua_ok" -eq 1 ] || warn "stylua 安装失败或装上跑不了，lua 文件格式化将不可用，其余不受影响"
     fi
 
     # 配置：备份旧配置（不像原文直接 rm -rf）
