@@ -27,7 +27,7 @@ curl -fsSL https://raw.githubusercontent.com/hanigege/scripts/main/linux_user_ss
 
 文件：[`freebsd_user_ssh_harden.sh`](./freebsd_user_ssh_harden.sh)
 
-适用于 FreeBSD 的 SSH 加固，交互式选登录用户：普通用户模式禁 root 登录、仅该用户公钥登录；root 模式 root 仅公钥登录。两种模式都从 GitHub 导入公钥（指纹确认）、改 SSH 端口（默认 `10521`，可改）、关密码登录。用系统自带 `fetch` 下载；root 运行可给任意用户配置，普通用户运行需 `sudo`（FreeBSD 默认无 sudo，没有就用 root 或面板 VNC 登录运行）。
+适用于 FreeBSD 的 SSH 管理，交互菜单三模式：1 公钥加固（选登录用户，普通用户禁 root / root 仅公钥，导入 GitHub 公钥、改端口默认 `10521`、关密码）；2 开启 root 密码登录并保留普通用户登录（新装系统 root SSH 登不进时用）；3 开启 root 密码登录并关闭普通用户登录。用系统自带 `fetch` 下载；root 运行可给任意用户配置，普通用户运行需 `sudo`（FreeBSD 默认无 sudo，没有就用 root 或面板 VNC 登录运行）。
 
 ```sh
 fetch -o /tmp/freebsd_user_ssh_harden.sh https://raw.githubusercontent.com/hanigege/scripts/main/freebsd_user_ssh_harden.sh && sh /tmp/freebsd_user_ssh_harden.sh
@@ -144,7 +144,7 @@ curl -fsSL https://raw.githubusercontent.com/hanigege/scripts/main/linux_user_ss
 
 File: [`freebsd_user_ssh_harden.sh`](./freebsd_user_ssh_harden.sh)
 
-Interactive FreeBSD SSH hardening. Pick the login user: a regular user gets root login disabled and key-only access for that user; root gets key-only root login. Both modes import GitHub public keys (fingerprint confirmation), change the SSH port (default `10521`), and disable password login. Download with the built-in `fetch`; run as root to configure any user, or as a regular user with `sudo`.
+Interactive FreeBSD SSH manager with three modes: 1) key hardening (pick the login user; regular user disables root, root gets key-only login; imports GitHub keys, changes port, disables passwords), 2) enable root password login while keeping regular users, 3) enable root password login and disable regular users. Download with the built-in `fetch`; run as root to configure any user, or as a regular user with `sudo`.
 
 ```sh
 fetch -o /tmp/freebsd_user_ssh_harden.sh https://raw.githubusercontent.com/hanigege/scripts/main/freebsd_user_ssh_harden.sh && sh /tmp/freebsd_user_ssh_harden.sh
