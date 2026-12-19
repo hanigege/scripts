@@ -892,6 +892,17 @@ filter = sshd[mode=aggressive]
 logpath = /var/log/auth.log
 action = pf
 EOF
+    # 上游 pf action 用 pfctl -f-（无空格），FreeBSD 15 的 pfctl 报语法错误，
+    # 封禁只进表不生成拦截规则。用 pf.local 覆盖为 -f - 修正版。
+    cat > "$(dirname "$F2B_JAIL")/action.d/pf.local" <<'EOF'
+# 由 pf_manager.sh 生成：修正上游 pfctl -f- 语法问题
+[Definition]
+actionstart = echo "table <<tablename>-<name>> persist counters" | <pfctl> -f -
+              port="<port>"; if [ "$port" != "" ] && case "$port" in \{*) false;; esac; then port="{$port}"; fi
+              protocol="<protocol>"; if [ "$protocol" != "all" ]; then protocol="proto $protocol"; else protocol=all; fi
+              echo "<block> $protocol from <<tablename>-<name>> to <actiontype>" | <pfctl> -f -
+actionstop = <pfctl> -sr 2>/dev/null | grep -v <tablename>-<name> | <pfctl> -f -
+EOF
 }
 
 # pf.conf 里在 pf_manager anchor 之前插入 f2b anchor 引用（封禁规则先于放行评估）
