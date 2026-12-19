@@ -33,8 +33,6 @@ STATE_FILE="/etc/pf_ports.list"
 BLACKLIST_FILE="/etc/pf_blacklist.txt"
 WHITELIST_FILE="/etc/pf_whitelist.txt"
 F2B_SETTINGS="/etc/pf_fail2ban.conf"
-F2B_SERVICES="/etc/pf_fail2ban_services.conf"
-F2B_SSHD_OFF="/etc/pf_fail2ban_sshd_off"
 F2B_JAIL="/usr/local/etc/fail2ban/jail.local"
 F2B_MARK_BEGIN="# >>> pf_manager fail2ban anchor >>>"
 F2B_MARK_END="# <<< pf_manager fail2ban anchor <<<"
@@ -877,7 +875,6 @@ f2b_write_jail() {
     while read -r wip; do
         [ -n "$wip" ] && ignore="$ignore $wip"
     done < "$WHITELIST_FILE"
-    sshd_enabled=true; [ -f "$F2B_SSHD_OFF" ] && sshd_enabled=false
     mkdir -p "$(dirname "$F2B_JAIL")" || return 1
     cat > "$F2B_JAIL" <<EOF
 # 由 pf_manager.sh 生成，请勿手改（改阈值/白名单请用脚本菜单 13）
@@ -889,27 +886,12 @@ maxretry = $F2B_MAXRETRY
 backend = polling
 
 [sshd]
-enabled = $sshd_enabled
+enabled = true
 port = $ssh_csv
 filter = sshd[mode=aggressive]
 logpath = /var/log/auth.log
 action = pf[port="$ssh_csv"]
 EOF
-    # 附加受保护服务（菜单 13-9 添加）：name|filter|logpath|ports
-    if [ -f "$F2B_SERVICES" ]; then
-        while IFS='|' read -r j_name j_filter j_log j_ports; do
-            [ -n "$j_name" ] || continue
-            cat >> "$F2B_JAIL" <<EOF2
-
-[$j_name]
-enabled = true
-port = $j_ports
-filter = $j_filter
-logpath = $j_log
-action = pf[port="$j_ports"]
-EOF2
-        done < "$F2B_SERVICES"
-    fi
     # 上游 pf action 用 pfctl -f- 且表/规则分两次加载，FreeBSD 15 的 pfctl
     # 报语法错误，封禁只进表不生成拦截规则。pf.local 覆盖为一次加载修正版。
     cat > "$(dirname "$F2B_JAIL")/action.d/pf.local" <<'EOF'
@@ -1092,207 +1074,6 @@ f2b_uninstall() {
     echo "fail2ban 已卸载。pf.conf 里的 f2b anchor 引用保留无害，重装即用。"
 }
 
-# 添加受保护服务：写 services 文件 + pf 放行端口 + 重写 jail + 重启 fail2ban
-f2b_add_service_entry() {
-    svc_name="$1"; svc_filter="$2"; svc_log="$3"; svc_ports="$4"
-    case "$svc_name" in *[!a-zA-Z0-9_-]*|"") echo "错误：服务名只能用字母数字-_。"; return 1;; esac
-    case "$svc_filter" in *[!a-zA-Z0-9_.-]*|"") echo "错误：过滤器名不合法。"; return 1;; esac
-    case "$svc_log" in /*) ;; *) echo "错误：日志路径要写绝对路径。"; return 1;; esac
-    touch "$F2B_SERVICES" 2>/dev/null || { echo "错误：写不了 $F2B_SERVICES（需要 root）。"; return 1; }
-    if grep -q "^${svc_name}|" "$F2B_SERVICES"; then
-        echo "服务 $svc_name 已在保护名单里，先用菜单 13-10 移除再添加。"; return 1
-    fi
-    if [ ! -f "$svc_log" ]; then
-        mkdir -p "$(dirname "$svc_log")" && touch "$svc_log" \
-            && echo "提示：日志 $svc_log 还不存在，已建空文件占位；确认服务确实往这里写日志，否则保护不生效。"
-    fi
-    printf '%s|%s|%s|%s\n' "$svc_name" "$svc_filter" "$svc_log" "$svc_ports" >> "$F2B_SERVICES"
-    chmod 600 "$F2B_SERVICES"
-    ensure_base_files || return 1
-    candidate="${STATE_FILE}.candidate.$$"
-    cp "$STATE_FILE" "$candidate"
-    oldifs="$IFS"; IFS=','
-    for one_port in $svc_ports; do
-        grep -qx "tcp $one_port " "$candidate" || grep -qx "tcp $one_port" "$candidate" \
-            || echo "tcp $one_port " >> "$candidate"
-    done
-    IFS="$oldifs"
-    if ! apply_rules "$candidate" no; then rm -f "$candidate"; echo "错误：pf 放行端口失败，服务已记录，修好后菜单 12 重新应用。"; return 1; fi
-    f2b_write_jail || { echo "错误：写 jail 失败。"; return 1; }
-    if f2b_running; then
-        service fail2ban restart >/dev/null 2>&1 || { echo "错误：fail2ban 重启失败，看 /var/log/fail2ban.log（多半是过滤器名或日志路径不对）。"; return 1; }
-        sleep 2
-        if fail2ban-client status "$svc_name" >/dev/null 2>&1; then
-            echo "已添加受保护服务 $svc_name：端口 $svc_ports 已放行，失败登录将被封禁（阈值同 SSH）。"
-            fail2ban-client status "$svc_name" | sed 's/^/  /'
-        else
-            echo "警告：jail $svc_name 未生效，看 /var/log/fail2ban.log。"
-        fi
-    else
-        echo "已记录受保护服务 $svc_name 并放行端口 $svc_ports；fail2ban 未运行，菜单 13-1 启用后一并生效。"
-    fi
-}
-
-# Web 登录保护：按日志来源选（nginx/apache 文件、Caddy JSON 文件）
-f2b_write_caddy_filter() {
-    fdir="$(dirname "$F2B_JAIL")/filter.d"
-    mkdir -p "$fdir" || return 1
-    cat > "$fdir/caddy-auth.local" <<'EOF'
-# 由 pf_manager.sh 生成：Caddy JSON 访问日志 401/403
-[Definition]
-failregex = ^.*"remote_ip":"<HOST>".*"status":(?:401|403)\b
-            ^.*"status":(?:401|403)\b.*"remote_ip":"<HOST>"
-            ^.*"client_ip":"<HOST>".*"status":(?:401|403)\b
-            ^.*"status":(?:401|403)\b.*"client_ip":"<HOST>"
-ignoreregex =
-EOF
-}
-
-f2b_probe_log() {
-    for cand in "$@"; do
-        [ -f "$cand" ] && { echo "$cand"; return 0; }
-    done
-    return 1
-}
-
-f2b_add_web() {
-    echo "Web 服务的日志来源："
-    echo "1. nginx 文件日志"
-    echo "2. Apache 文件日志"
-    echo "3. Caddy（JSON 访问日志文件）"
-    echo "0. 取消"
-    printf "请选择 [0-3]: "
-    read -r w || return 0
-    case "$w" in
-        1)
-            log="$(f2b_probe_log /var/log/nginx/error.log /usr/local/var/log/nginx/error.log)" || {
-                echo "没探到 nginx 错误日志。先确认 nginx 已装且 error_log 已开（nginx.conf 里 error_log /var/log/nginx/error.log;），开好再来添加，不假装成功。"
-                return 1
-            }
-            echo "探到日志：$log"
-            f2b_add_service_entry nginx-http-auth nginx-http-auth "$log" 80,443 ;;
-        2)
-            log="$(f2b_probe_log /var/log/httpd-error.log /var/log/apache24/error.log /usr/local/var/log/apache24/error.log)" || {
-                echo "没探到 Apache 错误日志。先确认 Apache 已装且 ErrorLog 已开，开好再来添加。"
-                return 1
-            }
-            echo "探到日志：$log"
-            f2b_add_service_entry apache-auth apache-auth "$log" 80,443 ;;
-        3)
-            log="$(f2b_probe_log /var/log/caddy/access.log /usr/local/var/log/caddy/access.log /var/log/caddy.log)" || {
-                echo "没探到 Caddy 访问日志文件。Caddy 默认把日志打到 stdout，fail2ban 读不到。"
-                echo "在 Caddyfile 站点块里加文件日志后 reload，再回来添加："
-                echo "    log {"
-                echo "        output file /var/log/caddy/access.log"
-                echo "        format json"
-                echo "    }"
-                return 1
-            }
-            echo "探到日志：$log"
-            f2b_write_caddy_filter || { echo "错误：写 Caddy 过滤器失败。"; return 1; }
-            f2b_add_service_entry caddy-auth caddy-auth "$log" 80,443 ;;
-        0) return 0 ;;
-        *) echo "无效选项。" ;;
-    esac
-}
-
-f2b_add_service() {
-    echo "选择要加 fail2ban 保护的服务（自动放行端口+写 jail）："
-    echo "1. FTP（vsftpd，端口 21）"
-    echo "2. FTP（pure-ftpd，端口 21）"
-    echo "3. 邮件 Postfix（端口 25,587）"
-    echo "4. 邮件 Dovecot（端口 143,993,110,995）"
-    echo "5. Web 登录（nginx/Apache/Caddy，按日志来源选）"
-    echo "6. 自定义（jail 名+过滤器+日志路径+端口）"
-    echo "7. SSH（恢复默认保护，之前移除过才需要）"
-    echo "0. 取消"
-    printf "请选择 [0-7]: "
-    read -r pick || return 0
-    case "$pick" in
-        1) echo "提示：vsftpd 需在 vsftpd.conf 开 xferlog_enable=YES 并确认日志路径。"
-           f2b_add_service_entry vsftpd vsftpd /var/log/vsftpd.log 21 ;;
-        2) f2b_add_service_entry pure-ftpd pure-ftpd /var/log/pureftpd.log 21 ;;
-        3) f2b_add_service_entry postfix postfix /var/log/maillog 25,587 ;;
-        4) f2b_add_service_entry dovecot dovecot /var/log/maillog 143,993,110,995 ;;
-        5) f2b_add_web ;;
-        6)
-            printf "jail 名（如 myftp）: "; read -r c_name || return 0
-            printf "过滤器名（fail2ban 自带，如 vsftpd）: "; read -r c_filter || return 0
-            printf "日志绝对路径: "; read -r c_log || return 0
-            printf "端口（多个逗号分隔，如 21,2121）: "; read -r c_ports || return 0
-            f2b_add_service_entry "$c_name" "$c_filter" "$c_log" "$c_ports" ;;
-        7)
-            if [ -f "$F2B_SSHD_OFF" ]; then
-                rm -f "$F2B_SSHD_OFF"; f2b_write_jail
-                if f2b_running; then service fail2ban restart >/dev/null 2>&1; fi
-                echo "SSH 默认保护已恢复。"
-            else
-                echo "SSH 默认保护本来就开着，不用恢复。"
-            fi ;;
-        0) return 0 ;;
-        *) echo "无效选项。" ;;
-    esac
-    echo "注意：FTP 被动模式的数据端口段也要在主菜单 3 开放，fail2ban 只封登录端口。"
-}
-
-f2b_remove_service() {
-    echo "当前受保护服务："
-    if [ -f "$F2B_SSHD_OFF" ]; then
-        echo " 1. sshd（默认保护，已移除）"
-    else
-        echo " 1. sshd（默认保护，生效中）"
-    fi
-    svc_count=0
-    if [ -f "$F2B_SERVICES" ] && [ -s "$F2B_SERVICES" ]; then
-        while IFS='|' read -r l_name l_filter l_log l_ports; do
-            [ -n "$l_name" ] || continue
-            svc_count=$((svc_count + 1))
-            echo " $((svc_count + 1)). $l_name（端口 $l_ports）"
-        done < "$F2B_SERVICES"
-    fi
-    printf "输入要移除保护的序号（0 取消）: "
-    read -r idx || return 0
-    case "$idx" in ''|*[!0-9]*|0) echo "已取消。"; return 0;; esac
-    if [ "$idx" = "1" ]; then
-        [ -f "$F2B_SSHD_OFF" ] && { echo "SSH 保护已经移除了，恢复走菜单 13-9 选 7。"; return 0; }
-        echo "警告：移除后 SSH 不再有 fail2ban 防爆破保护，只剩 pf 速率限制和手动黑名单。"
-        confirm "确定移除 SSH 的 fail2ban 保护？" || { echo "已取消。"; return 0; }
-        printf "再确认一次，输入 yes 才执行: "
-        read -r sure || return 0
-        [ "$sure" = "yes" ] || { echo "已取消。"; return 0; }
-        touch "$F2B_SSHD_OFF" && chmod 600 "$F2B_SSHD_OFF"
-        f2b_write_jail
-        if f2b_running; then service fail2ban restart >/dev/null 2>&1; fi
-        echo "SSH 的 fail2ban 保护已移除（SSH 端口放行保留，那是登录通道不能关；恢复走菜单 13-9 选 7）。"
-        return 0
-    fi
-    line_no=$((idx - 1))
-    svc_line="$(sed -n "${line_no}p" "$F2B_SERVICES" 2>/dev/null)"
-    [ -n "$svc_line" ] || { echo "序号不对。"; return 1; }
-    svc_name="$(echo "$svc_line" | cut -d'|' -f1)"
-    svc_ports="$(echo "$svc_line" | cut -d'|' -f4)"
-    confirm "移除 $svc_name 的 fail2ban 保护？" || { echo "已取消。"; return 0; }
-    sed -i '' "${line_no}d" "$F2B_SERVICES"
-    f2b_write_jail
-    if f2b_running; then service fail2ban restart >/dev/null 2>&1; fi
-    echo "已移除 $svc_name 的保护。"
-    if confirm "一并关闭 pf 放行的端口 $svc_ports（服务将无法从外部访问，带 120 秒回滚确认）？"; then
-        ensure_base_files || return 1
-        candidate="${STATE_FILE}.candidate.$$"
-        cp "$STATE_FILE" "$candidate"
-        oldifs="$IFS"; IFS=','
-        for one_port in $svc_ports; do
-            grep -vx "tcp $one_port " "$candidate" | grep -vx "tcp $one_port" > "$candidate.tmp" || true
-            mv "$candidate.tmp" "$candidate"
-        done
-        IFS="$oldifs"
-        apply_rules "$candidate" yes && echo "端口 $svc_ports 已关闭。" || rm -f "$candidate"
-    else
-        echo "端口 $svc_ports 放行保留，需要关去主菜单 4。"
-    fi
-}
-
-
 fail2ban_menu() {
     while :; do
         echo ""
@@ -1312,10 +1093,8 @@ fail2ban_menu() {
         echo "6. 白名单：添加 IP"
         echo "7. 白名单：查看/移出 IP"
         echo "8. 卸载 fail2ban"
-        echo "9. 添加受保护服务（FTP/邮件/Web/自定义）"
-        echo "10. 移除受保护服务"
         echo "0. 返回主菜单"
-        printf "请选择 [0-10]: "
+        printf "请选择 [0-8]: "
         read -r sub || return 0
         case "$sub" in
             1) f2b_enable ;;
@@ -1326,8 +1105,6 @@ fail2ban_menu() {
             6) whitelist_add ;;
             7) whitelist_remove ;;
             8) f2b_uninstall ;;
-            9) f2b_add_service ;;
-            10) f2b_remove_service ;;
             0) return 0 ;;
             *) echo "无效选项。" ;;
         esac
