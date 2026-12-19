@@ -2,6 +2,7 @@
 # 新机器初始化：系统基础（上海时区+释放53端口）/ SSH 公钥+端口+加固 / tmux / Neovim / 中文语言环境
 # 交互菜单：一键全部，或分别安装。支持 Debian/Ubuntu、Alpine（RHEL 系尽力）。
 # 用法：bash server_setup.sh    （系统基础/SSH 模块需要 root；tmux/nvim 配置写到目标用户家目录）
+# Alpine 新机没有 bash/curl，先执行：apk add bash curl
 
 set -u
 
@@ -75,7 +76,11 @@ setup_timezone() {
         say "时区已是 $tz，跳过（当前时间 $(date '+%Y-%m-%d %H:%M:%S %Z')）"
         return 0
     fi
-    say "时区：${cur:-未知} -> $tz（如需回滚：timedatectl set-timezone ${cur:-UTC}）"
+    if command -v timedatectl >/dev/null 2>&1; then
+        say "时区：${cur:-未知} -> $tz（如需回滚：timedatectl set-timezone ${cur:-UTC}）"
+    else
+        say "时区：${cur:-未知} -> $tz（如需回滚：ln -sf /usr/share/zoneinfo/${cur:-UTC} /etc/localtime）"
+    fi
     # 有 systemd 优先 timedatectl；容器等环境失败则回退软链
     if command -v timedatectl >/dev/null 2>&1 && timedatectl set-timezone "$tz" 2>/dev/null; then
         :
@@ -452,7 +457,16 @@ setup_nvim() {
         npm install -g prettier || warn "prettier 安装失败，可稍后手动 npm install -g prettier（国内慢可换 npmmirror 源）"
     fi
     # stylua（配置里 lua 格式化要用，原文漏装，这里补上）
-    if ! command -v stylua >/dev/null; then
+    # 注意：官方 zip 是 glibc 版，Alpine（musl）跑不了，须走 apk 仓库版；
+    # 判断装没装好以能实际运行为准，不能只看文件存在
+    if ! stylua --version >/dev/null 2>&1; then
+      if [ "$PKG" = "apk" ]; then
+        if pkg_install stylua && stylua --version >/dev/null 2>&1; then
+            say "stylua 已安装（apk 仓库版）"
+        else
+            warn "stylua 安装失败，lua 文件格式化将不可用，其余不受影响"
+        fi
+      else
         local sarch
         case "$(uname -m)" in
             x86_64|amd64) sarch="x86_64" ;;
@@ -466,13 +480,15 @@ setup_nvim() {
                 && (command -v unzip >/dev/null || pkg_install unzip) \
                 && unzip -oq "$stmp/stylua.zip" -d "$stmp" \
                 && { install -m 755 "$stmp/stylua" /usr/local/bin/stylua 2>/dev/null \
-                     || { mkdir -p "$TARGET_HOME/.local/bin" && install -m 755 "$stmp/stylua" "$TARGET_HOME/.local/bin/stylua"; }; }; then
+                     || { mkdir -p "$TARGET_HOME/.local/bin" && install -m 755 "$stmp/stylua" "$TARGET_HOME/.local/bin/stylua"; }; } \
+                && { stylua --version >/dev/null 2>&1 || "$TARGET_HOME/.local/bin/stylua" --version >/dev/null 2>&1; }; then
                 say "stylua 已安装"
             else
-                warn "stylua 安装失败，lua 文件格式化将不可用，其余不受影响"
+                warn "stylua 安装失败或装上跑不了，lua 文件格式化将不可用，其余不受影响"
             fi
             rm -rf "$stmp"
         fi
+      fi
     fi
 
     # 配置：备份旧配置（不像原文直接 rm -rf）
