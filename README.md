@@ -78,6 +78,16 @@ curl -fsSL https://raw.githubusercontent.com/hanigege/scripts/main/Alpine_firewa
 fetch -o /root/pf-manager.sh https://raw.githubusercontent.com/hanigege/scripts/main/pf_manager.sh && chmod 700 /root/pf-manager.sh && /root/pf-manager.sh
 ```
 
+### Linux 防火墙 + fail2ban 管理
+
+文件：[`linux_firewall_manager.sh`](./linux_firewall_manager.sh)
+
+适用于 Debian/Ubuntu/Alpine 的交互式防火墙管理，nftables 后端（独立 table，不冲 Docker 规则，只管入站）。菜单与 FreeBSD 版 pf_manager 对齐：开放/关闭端口（TCP/UDP/端口段/限来源）、黑名单封解与过期、重置仅保留 SSH、日志查看；菜单 13 是 fail2ban 一键安装/启用/停用/卸载、阈值设置、封禁名单与解封，外加白名单防误封（同步 fail2ban ignoreip）。普通用户可直接运行（内部 sudo），SSH 端口自动探测保活，危险变更带 120 秒自动回滚。隔离干跑通过，Linux 真机待补测。
+
+```sh
+curl -fsSL -o linux_firewall_manager.sh https://raw.githubusercontent.com/hanigege/scripts/main/linux_firewall_manager.sh && bash linux_firewall_manager.sh
+```
+
 ### Debian/Ubuntu SSL 证书申请
 
 文件：[`ssl.sh`](./ssl.sh)
@@ -193,6 +203,16 @@ Interactive PF firewall manager for FreeBSD (verified on a real FreeBSD 15 host)
 
 ```sh
 fetch -o /root/pf-manager.sh https://raw.githubusercontent.com/hanigege/scripts/main/pf_manager.sh && chmod 700 /root/pf-manager.sh && /root/pf-manager.sh
+```
+
+### Linux firewall + fail2ban manager
+
+File: [`linux_firewall_manager.sh`](./linux_firewall_manager.sh)
+
+Interactive nftables firewall manager for Debian/Ubuntu/Alpine (dedicated table, Docker-safe, inbound only), menu aligned with the FreeBSD pf_manager: ports, blacklist, reset, logs, plus menu 13 fail2ban one-click install/enable/disable/uninstall, thresholds, ban list, and a whitelist synced to ignoreip. Runs as a regular user via sudo; SSH port auto-kept; risky changes arm a 120-second rollback. Dry-run verified; real-machine test pending.
+
+```sh
+curl -fsSL -o linux_firewall_manager.sh https://raw.githubusercontent.com/hanigege/scripts/main/linux_firewall_manager.sh && bash linux_firewall_manager.sh
 ```
 
 ### Debian/Ubuntu SSL certificate issuer
