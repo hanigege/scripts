@@ -4,6 +4,7 @@
 #   1 公钥加固：选登录用户，普通用户禁 root / root 仅公钥，改端口关密码
 #   2 开启 root 密码登录，保留普通用户登录（新装系统 root SSH 登不进时用）
 #   3 开启 root 密码登录，关闭普通用户登录（仅 root 可登录）
+#   4 安装 tmux + Neovim 并写入配置（与 Linux 版同一份配置）
 # 用法：sh freebsd_user_ssh_harden.sh
 #   root 运行可给任意用户配置；普通用户运行需 sudo（FreeBSD 默认无 sudo，
 #   没有就先用 root 或面板 VNC 登录运行本脚本）。
@@ -89,11 +90,236 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 
+
+# ---------- tmux + Neovim ----------
+setup_tmux_nvim() {
+    default_user="${SUDO_USER:-$(id -un)}"
+    ask "给哪个用户装 tmux/Neovim 配置" "$default_user"
+    _user="$REPLY"
+    id "$_user" >/dev/null 2>&1 || { err "用户 $_user 不存在"; return 1; }
+    _home="$(getent passwd "$_user" 2>/dev/null | cut -d: -f6)"
+    [ -n "$_home" ] || { err "取不到 $_user 的家目录"; return 1; }
+
+    say "安装 tmux / Neovim 及格式化依赖（pkg）..."
+    $SUDO pkg install -y tmux neovim git node npm jq || { err "pkg 安装失败"; return 1; }
+    command -v prettier >/dev/null 2>&1 || $SUDO npm install -g prettier || warn "prettier 安装失败，可稍后手动 npm install -g prettier"
+    command -v stylua >/dev/null 2>&1 || $SUDO pkg install -y stylua 2>/dev/null || warn "stylua 未装上（仓库可能没有），Lua 格式化暂不可用"
+
+    # tmux 配置（与 Linux 版 server_setup.sh 同一份）
+    _conf="$_home/.tmux.conf"
+    [ -e "$_conf" ] && cp -a "$_conf" "$_conf.bak.$(date +%Y%m%d%H%M%S)" && say "已备份 $_conf"
+    _term="xterm-256color"
+    infocmp tmux-256color >/dev/null 2>&1 && _term="tmux-256color"
+    cat > "$_conf" <<TMUXEOF
+# --- 基础设置 ---
+set -g mouse off
+set -g base-index 1
+set -g pane-base-index 1
+set -g renumber-windows on
+set -g history-limit 50000
+set -sg escape-time 10
+set -g focus-events on
+
+# --- 状态栏美化（通用无乱码版） ---
+set -g status-style "bg=#282c34,fg=#abb2bf"
+set -g status-left-length 30
+set -g status-left "#[bg=#61afef,fg=#282c34,bold] #S #[bg=default,fg=#61afef] "
+
+# vi 风格复制模式，y 复制并同步到系统剪贴板（OSC 52）
+setw -g mode-keys vi
+bind-key -T copy-mode-vi y send-keys -X copy-selection-and-cancel
+set -s set-clipboard on
+
+# 颜色与转义支持
+set -g default-terminal "$term"
+set-option -ga terminal-overrides ",xterm-256color:Tc"
+
+# Ctrl+a 后按 r 重读配置
+bind r source-file ~/.tmux.conf \; display-message "Config reloaded!"
+
+# --- 快捷键优化：前缀键 Ctrl+b 改 Ctrl+a ---
+unbind C-b
+set -g prefix C-a
+bind C-a send-prefix
+bind C-l send-keys C-l \; clear-history \; display-message "Screen and scrollback buffer cleared!"
+TMUXEOF
+    tmux -V
+    say "tmux 配置已写入 $_conf（前缀键 Ctrl+a）"
+
+    # Neovim 配置（与 Linux 版同一份 init.lua）
+    _cfg_dir="$_home/.config/nvim"
+    mkdir -p "$_cfg_dir"
+    [ -e "$_cfg_dir/init.lua" ] && cp -a "$_cfg_dir/init.lua" "$_cfg_dir/init.lua.bak.$(date +%Y%m%d%H%M%S)" && say "已备份 init.lua"
+    cat > "$_cfg_dir/init.lua" <<'LUAEOF'
+-- Basic settings
+vim.g.mapleader = ";"
+local opt = vim.opt
+opt.number = true
+opt.relativenumber = true
+opt.cursorline = true
+opt.termguicolors = true
+opt.encoding = "utf-8"
+opt.mouse = "a"
+opt.timeoutlen = 800
+opt.splitright = true
+opt.splitbelow = true
+
+-- Install lazy.nvim
+local lazypath = vim.fn.stdpath("data") .. "/lazy/lazy.nvim"
+if not (vim.uv or vim.loop).fs_stat(lazypath) then
+  vim.fn.system({
+    "git",
+    "clone",
+    "--filter=blob:none",
+    "https://github.com/folke/lazy.nvim.git",
+    "--branch=stable",
+    lazypath,
+  })
+end
+vim.opt.rtp:prepend(lazypath)
+
+-- Plugins
+require("lazy").setup({
+  spec = {
+    -- 1. Theme
+    {
+      "navarasu/onedark.nvim",
+      lazy = false,
+      priority = 1000,
+      config = function()
+        require("onedark").setup({ style = "dark" })
+        require("onedark").load()
+        local hl = vim.api.nvim_set_hl
+        hl(0, "Normal", { bg = "#1e2127", fg = "#abb2bf" })
+        hl(0, "NonText", { bg = "#1e2127", fg = "#3b4048" })
+        hl(0, "CursorLine", { bg = "#2c313a" })
+        hl(0, "Visual", { bg = "#3e4452" })
+        hl(0, "Search", { bg = "#61afef", fg = "#1e2127" })
+        hl(0, "IncSearch", { bg = "#98c379", fg = "#1e2127" })
+      end,
+    },
+    -- 2. File tree
+    {
+      "nvim-tree/nvim-tree.lua",
+      dependencies = { "nvim-tree/nvim-web-devicons" },
+      config = function()
+        require("nvim-tree").setup({
+          view = { width = 30, side = "left" },
+          renderer = { indent_markers = { enable = true } },
+        })
+      end,
+    },
+    -- 3. Remote clipboard (OSC 52)
+    {
+      "ojroques/nvim-osc52",
+      config = function()
+        require("osc52").setup()
+        vim.api.nvim_create_autocmd("TextYankPost", {
+          callback = function()
+            if vim.v.event.operator == "y" and vim.v.event.regname == "" then
+              require("osc52").copy_register("")
+            end
+          end,
+        })
+      end,
+    },
+    -- 4. Formatting
+    {
+      "stevearc/conform.nvim",
+      lazy = false,
+      config = function()
+        require("conform").setup({
+          formatters_by_ft = {
+            lua = { "stylua" },
+            json = { "jq" },
+            yaml = { "prettier" },
+            html = { "prettier" },
+            css = { "prettier" },
+            javascript = { "prettier" },
+            typescript = { "prettier" },
+            markdown = { "prettier" },
+          },
+          formatters = {
+            jq = {
+              command = "jq",
+              args = { "--indent", "2", "." },
+              stdin = true,
+            },
+          },
+          format_on_save = {
+            timeout_ms = 3000,
+            lsp_format = "fallback",
+          },
+          notify_on_error = true,
+        })
+      end,
+    },
+  },
+})
+
+-- Keymaps
+local map = vim.keymap.set
+map("n", "<leader>w", ":w<CR>", { silent = true })
+map("n", "<leader>q", ":q<CR>", { silent = true })
+map("n", "<CR>", ":noh<CR><CR>", { silent = true })
+
+-- Toggle or focus file tree: ;t
+map("n", "<leader>t", function()
+  local view = require("nvim-tree.view")
+  if view.is_visible() then
+    if vim.api.nvim_get_current_win() == view.get_winnr() then
+      vim.cmd("wincmd p")
+    else
+      vim.cmd("NvimTreeFocus")
+    end
+  else
+    vim.cmd("NvimTreeToggle")
+  end
+end, { silent = true })
+
+-- Format manually: ;f / F3
+local function format_buffer()
+  require("conform").format({
+    async = false,
+    timeout_ms = 3000,
+    lsp_format = "fallback",
+  }, function(err)
+    if err then
+      vim.notify("Format failed: " .. err, vim.log.levels.ERROR)
+    else
+      vim.notify("Format done", vim.log.levels.INFO)
+    end
+  end)
+end
+map({ "n", "v" }, "<leader>f", format_buffer, { silent = true })
+map({ "n", "v" }, "<F3>", format_buffer, { silent = true })
+
+-- Window navigation
+map("n", "<C-h>", "<C-w>h")
+map("n", "<C-l>", "<C-w>l")
+map("n", "<C-j>", "<C-w>j")
+map("n", "<C-k>", "<C-w>k")
+LUAEOF
+    if [ "$(id -u)" -eq 0 ] && [ "$_user" != "root" ]; then
+        chown "$_user" "$_conf" 2>/dev/null || true
+        chown -R "$_user" "$_home/.config" 2>/dev/null || true
+    fi
+    nvim --version | head -1
+    say "同步 Neovim 插件（首次需要联网拉 GitHub）..."
+    if [ "$(id -u)" -eq 0 ] && [ "$_user" != "root" ]; then
+        su - "$_user" -c 'nvim --headless "+Lazy! sync" +qa' || warn "插件同步未完成，首次打开 nvim 时会自动继续，或手动 :Lazy sync"
+    else
+        nvim --headless "+Lazy! sync" +qa || warn "插件同步未完成，首次打开 nvim 时会自动继续，或手动 :Lazy sync"
+    fi
+    say "tmux/Neovim 完成：tmux 前缀 Ctrl+a；nvim ;t 文件树、;f/F3 格式化、;w 保存、;q 退出"
+}
+
 # ---------- 模式选择 ----------
 say "=== FreeBSD SSH 管理 ==="
 echo "1. 公钥加固：导入 GitHub 公钥 + 改端口 + 关密码（选登录用户）"
 echo "2. 开启 root 密码登录，保留普通用户登录"
 echo "3. 开启 root 密码登录，关闭普通用户登录（仅 root）"
+echo "4. 安装 tmux + Neovim 并写入配置"
 echo "0. 退出"
 ask "请选择" "1"
 case "$REPLY" in
@@ -124,6 +350,7 @@ EOF
         fi
         exit $?
         ;;
+    4) setup_tmux_nvim; exit $? ;;
     0) exit 0 ;;
     *) err "无效选项"; exit 1 ;;
 esac
