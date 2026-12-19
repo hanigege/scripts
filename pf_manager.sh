@@ -1054,6 +1054,26 @@ whitelist_remove() {
     echo "已移出白名单：$ip"
 }
 
+
+f2b_uninstall() {
+    f2b_installed || { echo "fail2ban 未安装，无需卸载。"; return 0; }
+    confirm "卸载 fail2ban（封禁随之释放，手动黑名单/白名单不受影响）？" || { echo "已取消。"; return 0; }
+    service fail2ban stop 2>/dev/null || true
+    sysrc fail2ban_enable="NO" >/dev/null 2>&1 || true
+    pkgname="$(pkg query '%n' 2>/dev/null | grep -E 'fail2ban' | head -n 1)"
+    [ -n "$pkgname" ] || pkgname="$(pkg info 2>/dev/null | awk '/fail2ban/{print $1; exit}' | sed 's/-[0-9][0-9.]*.*//')"
+    if [ -n "$pkgname" ]; then
+        env ASSUME_ALWAYS_YES=yes pkg delete -y "$pkgname" || { echo "错误：pkg 卸载 $pkgname 失败。"; return 1; }
+    fi
+    if confirm "连配置一起删（jail.local/阈值设置；白名单文件保留）？"; then
+        rm -f "$F2B_JAIL" "$F2B_SETTINGS" "$(dirname "$F2B_JAIL")/action.d/pf.local"
+        echo "配置已删除。"
+    else
+        echo "配置保留，重新启用选菜单 13-1 一键装回。"
+    fi
+    echo "fail2ban 已卸载。pf.conf 里的 f2b anchor 引用保留无害，重装即用。"
+}
+
 fail2ban_menu() {
     while :; do
         echo ""
@@ -1072,8 +1092,9 @@ fail2ban_menu() {
         echo "5. 设置阈值（失败次数/窗口/封禁时长）"
         echo "6. 白名单：添加 IP"
         echo "7. 白名单：查看/移出 IP"
+        echo "8. 卸载 fail2ban"
         echo "0. 返回主菜单"
-        printf "请选择 [0-7]: "
+        printf "请选择 [0-8]: "
         read -r sub || return 0
         case "$sub" in
             1) f2b_enable ;;
@@ -1083,6 +1104,7 @@ fail2ban_menu() {
             5) f2b_settings_menu ;;
             6) whitelist_add ;;
             7) whitelist_remove ;;
+            8) f2b_uninstall ;;
             0) return 0 ;;
             *) echo "无效选项。" ;;
         esac
