@@ -458,8 +458,7 @@ apply_rules() {
         fi
     fi
 
-    if ! cp "$ANCHOR_TMP" "${ANCHOR_FILE}.tmp.$$" || ! mv "${ANCHOR_FILE}.tmp.$$" "$ANCHOR_FILE"; then
-        rm -f "${ANCHOR_FILE}.tmp.$$"
+    if ! mv "$ANCHOR_TMP" "$ANCHOR_FILE"; then
         echo "错误：写入 $ANCHOR_FILE 失败，状态文件未改动。"
         return 1
     fi
@@ -578,7 +577,12 @@ view_rules() {
         pfctl -sr 2>/dev/null || echo "（PF 未启用或无规则）"
         return 0
     fi
-    pfctl -a "$ANCHOR_NAME" -sr || echo "错误：读取规则失败（PF 可能未启用）。"
+    if ! pf_is_enabled; then
+        echo "（PF 未启用，规则未生效；文件中的规则见 $ANCHOR_FILE）"
+        cat "$ANCHOR_FILE" 2>/dev/null
+        return 0
+    fi
+    pfctl -a "$ANCHOR_NAME" -sr || echo "错误：读取规则失败。"
 }
 
 view_blacklist() {
