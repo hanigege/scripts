@@ -890,7 +890,7 @@ enabled = true
 port = $ssh_csv
 filter = sshd[mode=aggressive]
 logpath = /var/log/auth.log
-action = pf
+action = pf[port="$ssh_csv"]
 EOF
     # 上游 pf action 用 pfctl -f- 且表/规则分两次加载，FreeBSD 15 的 pfctl
     # 报语法错误，封禁只进表不生成拦截规则。pf.local 覆盖为一次加载修正版。
