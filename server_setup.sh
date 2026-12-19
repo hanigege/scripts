@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# 新机器初始化：SSH 公钥+端口+加固 / tmux / Neovim / 中文语言环境
+# 新机器初始化：系统基础（上海时区+释放53端口）/ SSH 公钥+端口+加固 / tmux / Neovim / 中文语言环境
 # 交互菜单：一键全部，或分别安装。支持 Debian/Ubuntu、Alpine（RHEL 系尽力）。
-# 用法：bash server_setup.sh    （SSH 模块需要 root；tmux/nvim 配置写到目标用户家目录）
+# 用法：bash server_setup.sh    （系统基础/SSH 模块需要 root；tmux/nvim 配置写到目标用户家目录）
 
 set -u
 
@@ -57,6 +57,142 @@ backup_file() { # 存在则带时间戳备份
     [ -e "$1" ] || return 0
     local bak="$1.bak.$(date +%Y%m%d%H%M%S)"
     cp -a "$1" "$bak" && say "已备份 $1 -> $bak"
+}
+
+# ---------- 系统基础：上海时区 + 释放 53 端口 ----------
+setup_timezone() {
+    local tz="Asia/Shanghai" cur=""
+    if command -v timedatectl >/dev/null 2>&1; then
+        cur="$(timedatectl show -p Timezone --value 2>/dev/null)"
+    fi
+    if [ -z "$cur" ] && [ -L /etc/localtime ]; then
+        cur="$(readlink /etc/localtime | sed 's|.*/zoneinfo/||')"
+    fi
+    if [ -z "$cur" ] && [ -r /etc/timezone ]; then
+        cur="$(cat /etc/timezone)"
+    fi
+    if [ "$cur" = "$tz" ]; then
+        say "时区已是 $tz，跳过（当前时间 $(date '+%Y-%m-%d %H:%M:%S %Z')）"
+        return 0
+    fi
+    say "时区：${cur:-未知} -> $tz（如需回滚：timedatectl set-timezone ${cur:-UTC}）"
+    # 有 systemd 优先 timedatectl；容器等环境失败则回退软链
+    if command -v timedatectl >/dev/null 2>&1 && timedatectl set-timezone "$tz" 2>/dev/null; then
+        :
+    else
+        if [ ! -e "/usr/share/zoneinfo/$tz" ]; then
+            pkg_install tzdata || { err "tzdata 安装失败，时区未改"; return 1; }
+        fi
+        ln -sf "/usr/share/zoneinfo/$tz" /etc/localtime || { err "时区软链设置失败"; return 1; }
+        printf '%s\n' "$tz" > /etc/timezone 2>/dev/null || true
+    fi
+    say "时区完成：$(date '+%Y-%m-%d %H:%M:%S %Z')"
+}
+
+# 释放 53 端口：安全折中法——不关不停用 systemd-resolved，
+# 只关它的本地 stub 监听（127.0.0.53:53），resolved 继续跑、系统 DNS 不断。
+setup_release53() {
+    if ! command -v systemctl >/dev/null 2>&1 \
+       || ! systemctl cat systemd-resolved.service >/dev/null 2>&1; then
+        say "未检测到 systemd-resolved，53 端口未被系统 stub 占用，跳过"
+        return 0
+    fi
+    if ! systemctl is-active --quiet systemd-resolved; then
+        say "systemd-resolved 未运行，53 端口未被其占用，跳过"
+        return 0
+    fi
+    local stub_listen=""
+    if command -v ss >/dev/null 2>&1; then
+        stub_listen="$(ss -tuln 2>/dev/null | grep -E '127\.0\.0\.5[34]:53[[:space:]]' || true)"
+    fi
+    if [ -z "$stub_listen" ]; then
+        say "systemd-resolved 未监听 127.0.0.53:53（53 已释放或 stub 本就关着），跳过"
+        return 0
+    fi
+    # 53 上若还有别的服务在听，只警告不动它
+    if command -v ss >/dev/null 2>&1; then
+        local others
+        others="$(ss -tulnp 2>/dev/null | grep -E '[:.]53[[:space:]]' | grep -v 'systemd-resolve' || true)"
+        [ -n "$others" ] && warn "53 端口另有服务在监听（本脚本不会动它）：$others"
+    fi
+
+    # 改动前先测一次 DNS，改后对照：改前就不通则不拿改后结果判失败
+    local dns_before=1
+    if timeout 10 getent hosts github.com >/dev/null 2>&1; then dns_before=0; fi
+
+    # drop-in 写 DNSStubListener=no（语义同改主配置；回滚=删此文件）
+    local dropin_dir="/etc/systemd/resolved.conf.d"
+    local dropin="$dropin_dir/99-server-setup-no-stub.conf"
+    local dropin_existed=0
+    mkdir -p "$dropin_dir" || { err "无法创建 $dropin_dir"; return 1; }
+    if [ -e "$dropin" ]; then dropin_existed=1; backup_file "$dropin"; fi
+    printf '# 由 server_setup.sh 生成：关闭 resolved 本地 stub 监听，释放 53 端口\n[Resolve]\nDNSStubListener=no\n' > "$dropin" \
+        || { err "写入 $dropin 失败，未做其它修改"; return 1; }
+
+    # resolv.conf 保护：stub 关掉后若还指着 127.0.0.53，解析会断。
+    # 软链到 stub 版（Ubuntu 默认）-> 改指上游名单版；普通文件且只有
+    # 127.0.0.53 一个 nameserver -> 备份后换成上游名单内容。
+    local resolv_old_link="" resolv_backup=""
+    if [ -L /etc/resolv.conf ]; then
+        resolv_old_link="$(readlink /etc/resolv.conf)"
+        case "$resolv_old_link" in
+            *stub-resolv.conf)
+                if [ -e /run/systemd/resolve/resolv.conf ]; then
+                    ln -sf /run/systemd/resolve/resolv.conf /etc/resolv.conf
+                    say "resolv.conf 已改指上游名单版（原指 stub，stub 关闭后会断解析）"
+                else
+                    warn "/run/systemd/resolve/resolv.conf 不存在，resolv.conf 未改，stub 关闭后请手动确认 DNS"
+                    resolv_old_link=""
+                fi
+                ;;
+            *) resolv_old_link="" ;;
+        esac
+    elif [ -f /etc/resolv.conf ] \
+         && grep -Eq '^[[:space:]]*nameserver[[:space:]]+127\.0\.0\.53[[:space:]]*$' /etc/resolv.conf \
+         && ! grep -E '^[[:space:]]*nameserver[[:space:]]+' /etc/resolv.conf | grep -qv '127\.0\.0\.53'; then
+        if [ -s /run/systemd/resolve/resolv.conf ]; then
+            backup_file /etc/resolv.conf
+            resolv_backup="$(ls -t /etc/resolv.conf.bak.* 2>/dev/null | head -1)"
+            cp /run/systemd/resolve/resolv.conf /etc/resolv.conf
+            say "resolv.conf 原只有 stub 地址，已备份并换成上游服务器名单"
+        else
+            warn "resolv.conf 只有 stub 地址且拿不到上游名单，未改它，stub 关闭后请手动确认 DNS"
+        fi
+    fi
+
+    systemctl reload-or-restart systemd-resolved 2>/dev/null \
+        || systemctl restart systemd-resolved 2>/dev/null
+
+    # 验收：stub 不再监听 53，且改前能解析则改后也必须能
+    local ok=0
+    if command -v ss >/dev/null 2>&1 \
+       && ss -tuln 2>/dev/null | grep -Eq '127\.0\.0\.5[34]:53[[:space:]]'; then
+        ok=1
+    fi
+    if [ "$ok" -eq 0 ] && [ "$dns_before" -eq 0 ]; then
+        timeout 10 getent hosts github.com >/dev/null 2>&1 || ok=1
+    fi
+    if [ "$ok" -ne 0 ]; then
+        err "释放 53 后验收未通过（stub 仍在监听或 DNS 解析中断），正在自动回滚"
+        if [ "$dropin_existed" -eq 0 ]; then rm -f "$dropin"; fi
+        if [ -n "$resolv_old_link" ]; then ln -sf "$resolv_old_link" /etc/resolv.conf; fi
+        if [ -n "$resolv_backup" ]; then cp -a "$resolv_backup" /etc/resolv.conf; fi
+        systemctl reload-or-restart systemd-resolved 2>/dev/null \
+            || systemctl restart systemd-resolved 2>/dev/null
+        err "已回滚到改动前状态，请检查 systemd-resolved 状态后重试"
+        return 1
+    fi
+    say "53 端口已释放：systemd-resolved 继续运行，仅关闭本地 stub 监听"
+    say "回滚方法：删除 $dropin 并 systemctl restart systemd-resolved（resolv.conf 如需恢复指回 stub 版）"
+}
+
+setup_system() {
+    say "=== 系统基础：上海时区 + 释放 53 端口 ==="
+    if [ "$(id -u)" -ne 0 ]; then err "系统基础模块需要 root 运行"; return 1; fi
+    local rc=0
+    setup_timezone || rc=1
+    setup_release53 || rc=1
+    return $rc
 }
 
 # ---------- SSH ----------
@@ -558,20 +694,22 @@ while true; do
     cat <<'MENU'
 
 请选择：
-  1) 一键全部（SSH + tmux + Neovim + 中文语言环境）
+  1) 一键全部（系统基础 + SSH + tmux + Neovim + 中文语言环境）
   2) SSH：GitHub 公钥导入 + 改端口 + 安全加固
   3) tmux 安装与配置
   4) Neovim 安装与配置
   5) 中文语言环境（zh_CN.UTF-8，防中文文件名乱码）
+  6) 系统基础：上海时区 + 释放 53 端口（关 resolved stub 监听）
   0) 退出
 MENU
     read -r -p "输入选项: " choice || break
     case "$choice" in
-        1) setup_ssh; setup_tmux; setup_nvim; setup_locale ;;
+        1) setup_system; setup_ssh; setup_tmux; setup_nvim; setup_locale ;;
         2) setup_ssh ;;
         3) setup_tmux ;;
         4) setup_nvim ;;
         5) setup_locale ;;
+        6) setup_system ;;
         0) break ;;
         *) warn "无效选项" ;;
     esac
