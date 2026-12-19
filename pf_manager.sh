@@ -1133,18 +1133,80 @@ f2b_add_service_entry() {
     fi
 }
 
+# Web 登录保护：按日志来源选（nginx/apache 文件、Caddy JSON 文件）
+f2b_write_caddy_filter() {
+    fdir="$(dirname "$F2B_JAIL")/filter.d"
+    mkdir -p "$fdir" || return 1
+    cat > "$fdir/caddy-auth.local" <<'EOF'
+# 由 pf_manager.sh 生成：Caddy JSON 访问日志 401/403
+[Definition]
+failregex = ^.*"remote_ip":"<HOST>".*"status":(?:401|403)\b
+            ^.*"status":(?:401|403)\b.*"remote_ip":"<HOST>"
+            ^.*"client_ip":"<HOST>".*"status":(?:401|403)\b
+            ^.*"status":(?:401|403)\b.*"client_ip":"<HOST>"
+ignoreregex =
+EOF
+}
+
+f2b_probe_log() {
+    for cand in "$@"; do
+        [ -f "$cand" ] && { echo "$cand"; return 0; }
+    done
+    return 1
+}
+
+f2b_add_web() {
+    echo "Web 服务的日志来源："
+    echo "1. nginx 文件日志"
+    echo "2. Apache 文件日志"
+    echo "3. Caddy（JSON 访问日志文件）"
+    echo "0. 取消"
+    printf "请选择 [0-3]: "
+    read -r w || return 0
+    case "$w" in
+        1)
+            log="$(f2b_probe_log /var/log/nginx/error.log /usr/local/var/log/nginx/error.log)" || {
+                echo "没探到 nginx 错误日志。先确认 nginx 已装且 error_log 已开（nginx.conf 里 error_log /var/log/nginx/error.log;），开好再来添加，不假装成功。"
+                return 1
+            }
+            echo "探到日志：$log"
+            f2b_add_service_entry nginx-http-auth nginx-http-auth "$log" 80,443 ;;
+        2)
+            log="$(f2b_probe_log /var/log/httpd-error.log /var/log/apache24/error.log /usr/local/var/log/apache24/error.log)" || {
+                echo "没探到 Apache 错误日志。先确认 Apache 已装且 ErrorLog 已开，开好再来添加。"
+                return 1
+            }
+            echo "探到日志：$log"
+            f2b_add_service_entry apache-auth apache-auth "$log" 80,443 ;;
+        3)
+            log="$(f2b_probe_log /var/log/caddy/access.log /usr/local/var/log/caddy/access.log /var/log/caddy.log)" || {
+                echo "没探到 Caddy 访问日志文件。Caddy 默认把日志打到 stdout，fail2ban 读不到。"
+                echo "在 Caddyfile 站点块里加文件日志后 reload，再回来添加："
+                echo "    log {"
+                echo "        output file /var/log/caddy/access.log"
+                echo "        format json"
+                echo "    }"
+                return 1
+            }
+            echo "探到日志：$log"
+            f2b_write_caddy_filter || { echo "错误：写 Caddy 过滤器失败。"; return 1; }
+            f2b_add_service_entry caddy-auth caddy-auth "$log" 80,443 ;;
+        0) return 0 ;;
+        *) echo "无效选项。" ;;
+    esac
+}
+
 f2b_add_service() {
     echo "选择要加 fail2ban 保护的服务（自动放行端口+写 jail）："
     echo "1. FTP（vsftpd，端口 21）"
     echo "2. FTP（pure-ftpd，端口 21）"
     echo "3. 邮件 Postfix（端口 25,587）"
     echo "4. 邮件 Dovecot（端口 143,993,110,995）"
-    echo "5. Web 登录 Apache（端口 80,443）"
-    echo "6. Web 登录 nginx（端口 80,443）"
-    echo "7. 自定义（jail 名+过滤器+日志路径+端口）"
-    echo "8. SSH（恢复默认保护，之前移除过才需要）"
+    echo "5. Web 登录（nginx/Apache/Caddy，按日志来源选）"
+    echo "6. 自定义（jail 名+过滤器+日志路径+端口）"
+    echo "7. SSH（恢复默认保护，之前移除过才需要）"
     echo "0. 取消"
-    printf "请选择 [0-8]: "
+    printf "请选择 [0-7]: "
     read -r pick || return 0
     case "$pick" in
         1) echo "提示：vsftpd 需在 vsftpd.conf 开 xferlog_enable=YES 并确认日志路径。"
@@ -1152,15 +1214,14 @@ f2b_add_service() {
         2) f2b_add_service_entry pure-ftpd pure-ftpd /var/log/pureftpd.log 21 ;;
         3) f2b_add_service_entry postfix postfix /var/log/maillog 25,587 ;;
         4) f2b_add_service_entry dovecot dovecot /var/log/maillog 143,993,110,995 ;;
-        5) f2b_add_service_entry apache-auth apache-auth /var/log/httpd-error.log 80,443 ;;
-        6) f2b_add_service_entry nginx-http-auth nginx-http-auth /var/log/nginx/error.log 80,443 ;;
-        7)
+        5) f2b_add_web ;;
+        6)
             printf "jail 名（如 myftp）: "; read -r c_name || return 0
             printf "过滤器名（fail2ban 自带，如 vsftpd）: "; read -r c_filter || return 0
             printf "日志绝对路径: "; read -r c_log || return 0
             printf "端口（多个逗号分隔，如 21,2121）: "; read -r c_ports || return 0
             f2b_add_service_entry "$c_name" "$c_filter" "$c_log" "$c_ports" ;;
-        8)
+        7)
             if [ -f "$F2B_SSHD_OFF" ]; then
                 rm -f "$F2B_SSHD_OFF"; f2b_write_jail
                 if f2b_running; then service fail2ban restart >/dev/null 2>&1; fi
@@ -1193,7 +1254,7 @@ f2b_remove_service() {
     read -r idx || return 0
     case "$idx" in ''|*[!0-9]*|0) echo "已取消。"; return 0;; esac
     if [ "$idx" = "1" ]; then
-        [ -f "$F2B_SSHD_OFF" ] && { echo "SSH 保护已经移除了，恢复走菜单 13-9 选 8。"; return 0; }
+        [ -f "$F2B_SSHD_OFF" ] && { echo "SSH 保护已经移除了，恢复走菜单 13-9 选 7。"; return 0; }
         echo "警告：移除后 SSH 不再有 fail2ban 防爆破保护，只剩 pf 速率限制和手动黑名单。"
         confirm "确定移除 SSH 的 fail2ban 保护？" || { echo "已取消。"; return 0; }
         printf "再确认一次，输入 yes 才执行: "
@@ -1202,7 +1263,7 @@ f2b_remove_service() {
         touch "$F2B_SSHD_OFF" && chmod 600 "$F2B_SSHD_OFF"
         f2b_write_jail
         if f2b_running; then service fail2ban restart >/dev/null 2>&1; fi
-        echo "SSH 的 fail2ban 保护已移除（SSH 端口放行保留，那是登录通道不能关；恢复走菜单 13-9 选 8）。"
+        echo "SSH 的 fail2ban 保护已移除（SSH 端口放行保留，那是登录通道不能关；恢复走菜单 13-9 选 7）。"
         return 0
     fi
     line_no=$((idx - 1))

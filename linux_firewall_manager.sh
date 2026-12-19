@@ -596,33 +596,133 @@ f2b_add_service_entry() {
     fi
 }
 
+# Web 登录保护：nginx/apache 文件、Caddy JSON、Docker 容器日志
+f2b_write_caddy_filter() {
+    fdir="$(dirname "$F2B_JAIL")/filter.d"
+    $SUDO mkdir -p "$fdir" || return 1
+    cat <<'EOF' | $SUDO tee "$fdir/caddy-auth.local" >/dev/null
+# 由 linux_firewall_manager.sh 生成：Caddy JSON 访问日志 401/403
+[Definition]
+failregex = ^.*"remote_ip":"<HOST>".*"status":(?:401|403)\b
+            ^.*"status":(?:401|403)\b.*"remote_ip":"<HOST>"
+            ^.*"client_ip":"<HOST>".*"status":(?:401|403)\b
+            ^.*"status":(?:401|403)\b.*"client_ip":"<HOST>"
+ignoreregex =
+EOF
+}
+
+f2b_write_docker_filter() {
+    fdir="$(dirname "$F2B_JAIL")/filter.d"
+    $SUDO mkdir -p "$fdir" || return 1
+    cat <<'EOF' | $SUDO tee "$fdir/docker-web.local" >/dev/null
+# 由 linux_firewall_manager.sh 生成：Docker json-file 日志里的 Web 401/403
+# 覆盖 nginx/apache access 格式与 Caddy JSON（转义形态）
+[Definition]
+failregex = ^\{"log":"<HOST> - .*?\\" (?:401|403) 
+            ^.*\\"remote_ip\\":\\"<HOST>\\".*\\"status\\":(?:401|403)\b
+            ^.*\\"status\\":(?:401|403)\b.*\\"remote_ip\\":\\"<HOST>\\"
+ignoreregex =
+EOF
+}
+
+f2b_probe_log() {
+    for cand in "$@"; do
+        $SUDO test -f "$cand" && { echo "$cand"; return 0; }
+    done
+    return 1
+}
+
+f2b_add_web_docker() {
+    if ! command -v docker >/dev/null 2>&1; then
+        echo "没探到 docker 命令。容器日志保护需要宿主机能跑 docker，先确认 Docker 已装。"
+        return 1
+    fi
+    echo "运行中的容器："
+    $SUDO docker ps --format '  {{.Names}}  {{.Image}}' 2>/dev/null || { echo "docker ps 失败，确认 Docker 服务在跑且当前用户有权限（脚本会用 sudo）。"; return 1; }
+    printf "输入提供网页服务的容器名: "
+    read -r cname || return 0
+    [ -n "$cname" ] || { echo "已取消。"; return 0; }
+    logpath="$($SUDO docker inspect -f '{{.LogPath}}' "$cname" 2>/dev/null)"
+    if [ -z "$logpath" ] || ! $SUDO test -f "$logpath"; then
+        echo "没探到容器 $cname 的日志文件（LogPath=$logpath）。"
+        echo "容器日志驱动不是 json-file 时 fail2ban 读不到；在 compose 里给服务加 logging: driver: json-file 后重建容器再来。"
+        return 1
+    fi
+    echo "探到容器日志：$logpath"
+    printf "对外端口（多个逗号分隔，默认 80,443）: "
+    read -r wports || return 0
+    [ -n "$wports" ] || wports="80,443"
+    f2b_write_docker_filter || { echo "错误：写 Docker 过滤器失败。"; return 1; }
+    f2b_add_service_entry "docker-$cname" docker-web "$logpath" "$wports"
+}
+
+f2b_add_web() {
+    echo "Web 服务的日志来源："
+    echo "1. nginx 文件日志"
+    echo "2. Apache 文件日志"
+    echo "3. Caddy（JSON 访问日志文件）"
+    echo "4. Docker 容器日志（容器里跑的 nginx/Apache/Caddy）"
+    echo "0. 取消"
+    printf "请选择 [0-4]: "; read -r w || return 0
+    case "$w" in
+        1)
+            log="$(f2b_probe_log /var/log/nginx/error.log)" || {
+                echo "没探到 nginx 错误日志。先确认 nginx 已装且 error_log 已开，开好再来添加，不假装成功。"
+                return 1
+            }
+            echo "探到日志：$log"
+            f2b_add_service_entry nginx-http-auth nginx-http-auth "$log" 80,443 ;;
+        2)
+            log="$(f2b_probe_log /var/log/apache2/error.log /var/log/httpd/error_log)" || {
+                echo "没探到 Apache 错误日志。先确认 Apache 已装且 ErrorLog 已开，开好再来添加。"
+                return 1
+            }
+            echo "探到日志：$log"
+            f2b_add_service_entry apache-auth apache-auth "$log" 80,443 ;;
+        3)
+            log="$(f2b_probe_log /var/log/caddy/access.log /var/log/caddy.log)" || {
+                echo "没探到 Caddy 访问日志文件。Caddy 默认日志打到 stdout/journal，fail2ban 文件读法读不到。"
+                echo "在 Caddyfile 站点块里加文件日志后 reload，再回来添加："
+                echo "    log {"
+                echo "        output file /var/log/caddy/access.log"
+                echo "        format json"
+                echo "    }"
+                return 1
+            }
+            echo "探到日志：$log"
+            f2b_write_caddy_filter || { echo "错误：写 Caddy 过滤器失败。"; return 1; }
+            f2b_add_service_entry caddy-auth caddy-auth "$log" 80,443 ;;
+        4) f2b_add_web_docker ;;
+        0) return 0 ;;
+        *) echo "无效选项。" ;;
+    esac
+}
+
 f2b_add_service() {
     echo "选择要加 fail2ban 保护的服务（自动放行端口+写 jail）："
     echo "1. FTP（vsftpd，端口 21）"
     echo "2. FTP（pure-ftpd，端口 21）"
     echo "3. 邮件 Postfix（端口 25,587）"
     echo "4. 邮件 Dovecot（端口 143,993,110,995）"
-    echo "5. Web 登录 Apache（端口 80,443）"
-    echo "6. Web 登录 nginx（端口 80,443）"
-    echo "7. 自定义（jail 名+过滤器+日志路径+端口）"
-    echo "8. SSH（恢复默认保护，之前移除过才需要）"
+    echo "5. Web 登录（nginx/Apache/Caddy/Docker，按日志来源选）"
+    echo "6. 自定义（jail 名+过滤器+日志路径+端口）"
+    echo "7. SSH（恢复默认保护，之前移除过才需要）"
     echo "0. 取消"
-    printf "请选择 [0-8]: "; read -r pick || return 0
+    printf "请选择 [0-7]: "; read -r pick || return 0
     case "$pick" in
         1) echo "提示：vsftpd 需在 vsftpd.conf 开 xferlog_enable=YES 并确认日志路径。"
            f2b_add_service_entry vsftpd vsftpd /var/log/vsftpd.log 21 ;;
         2) f2b_add_service_entry pure-ftpd pure-ftpd /var/log/pureftpd.log 21 ;;
         3) f2b_add_service_entry postfix postfix /var/log/mail.log 25,587 ;;
         4) f2b_add_service_entry dovecot dovecot /var/log/mail.log 143,993,110,995 ;;
-        5) f2b_add_service_entry apache-auth apache-auth /var/log/apache2/error.log 80,443 ;;
-        6) f2b_add_service_entry nginx-http-auth nginx-http-auth /var/log/nginx/error.log 80,443 ;;
-        7)
+        5) f2b_add_web ;;
+        6)
             printf "jail 名（如 myftp）: "; read -r c_name || return 0
             printf "过滤器名（fail2ban 自带，如 vsftpd）: "; read -r c_filter || return 0
             printf "日志绝对路径: "; read -r c_log || return 0
             printf "端口（多个逗号分隔，如 21,2121）: "; read -r c_ports || return 0
             f2b_add_service_entry "$c_name" "$c_filter" "$c_log" "$c_ports" ;;
-        8)
+        7)
             if $SUDO test -f "$F2B_SSHD_OFF"; then
                 $SUDO rm -f "$F2B_SSHD_OFF"; f2b_write_jail
                 if f2b_running; then svc_restart fail2ban >/dev/null 2>&1; fi
@@ -654,7 +754,7 @@ f2b_remove_service() {
     printf "输入要移除保护的序号（0 取消）: "; read -r idx || return 0
     case "$idx" in ''|*[!0-9]*|0) echo "已取消。"; return 0;; esac
     if [ "$idx" = "1" ]; then
-        if $SUDO test -f "$F2B_SSHD_OFF"; then echo "SSH 保护已经移除了，恢复走菜单 13-9 选 8。"; return 0; fi
+        if $SUDO test -f "$F2B_SSHD_OFF"; then echo "SSH 保护已经移除了，恢复走菜单 13-9 选 7。"; return 0; fi
         echo "警告：移除后 SSH 不再有 fail2ban 防爆破保护，只剩速率限制和手动黑名单。"
         confirm "确定移除 SSH 的 fail2ban 保护？" || { echo "已取消。"; return 0; }
         printf "再确认一次，输入 yes 才执行: "; read -r sure || return 0
@@ -662,7 +762,7 @@ f2b_remove_service() {
         $SUDO touch "$F2B_SSHD_OFF" && $SUDO chmod 600 "$F2B_SSHD_OFF"
         f2b_write_jail
         if f2b_running; then svc_restart fail2ban >/dev/null 2>&1; fi
-        echo "SSH 的 fail2ban 保护已移除（SSH 端口放行保留，那是登录通道不能关；恢复走菜单 13-9 选 8）。"
+        echo "SSH 的 fail2ban 保护已移除（SSH 端口放行保留，那是登录通道不能关；恢复走菜单 13-9 选 7）。"
         return 0
     fi
     line_no=$((idx - 1))
