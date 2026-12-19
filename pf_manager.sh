@@ -201,7 +201,7 @@ get_ssh_ports() {
     ports=""
     if command -v sockstat >/dev/null 2>&1; then
         ports="$(sockstat -46 -l -P tcp 2>/dev/null \
-            | awk '$1 ~ /sshd/ { split($6, a, ":"); print a[length(a)] }' \
+            | awk '$2 ~ /sshd/ { split($6, a, ":"); print a[length(a)] }' \
             | awk 'NF && $0 ~ /^[0-9]+$/' \
             | sort -n -u)"
     fi
@@ -218,6 +218,15 @@ get_ssh_ports() {
         ports="22"
     fi
     printf '%s' "$ports"
+}
+
+# 新装 FreeBSD 上 pf 内核模块默认未加载，pfctl 连语法检查都会报
+# "Failed to open netlink"；变更前先确保模块在位
+ensure_pf_module() {
+    [ -e /dev/pf ] && return 0
+    kldload pf 2>/dev/null && [ -e /dev/pf ] && return 0
+    echo "错误：pf 内核模块未加载且 kldload pf 失败，请手动检查。"
+    return 1
 }
 
 pf_is_enabled() {
@@ -351,6 +360,9 @@ backup_file() {
 # 首次接管：往 /etc/pf.conf 插入 anchor 引用（不动原有规则），设开机启用
 takeover() {
     ensure_base_files || return 1
+    # 主配置引用了 anchor 文件，先建占位文件，否则 pfctl 验主配置会因
+    # anchor 文件不存在而失败（真实规则随后由 apply 写入覆盖）
+    [ -f "$ANCHOR_FILE" ] || : > "$ANCHOR_FILE" || return 1
     if ! grep -q '^pf_enable="YES"' /etc/rc.conf 2>/dev/null; then
         sysrc pf_enable="YES" >/dev/null || echo "警告：sysrc pf_enable 设置失败，开机可能不启用 PF。"
     fi
@@ -410,6 +422,7 @@ disarm_rollback() {
 apply_rules() {
     candidate="${1:-$STATE_FILE}"
     need_confirm="${2:-no}"
+    ensure_pf_module || return 1
     ensure_base_files || return 1
     normalize_state_file "$candidate" || return 1
     write_anchor_rules "$candidate" || { echo "错误：生成 PF 规则失败，未改动任何配置。"; return 1; }
@@ -440,7 +453,7 @@ apply_rules() {
         # 接管后主配置语法也要过检，不过检就恢复
         if ! pfctl -nf "$PF_CONF"; then
             echo "错误：接管后 $PF_CONF 语法检查失败，正在恢复备份。"
-            [ -n "$pf_bak" ] && cp "$pf_bak" "$PF_CONF"
+            if [ -n "$pf_bak" ]; then cp "$pf_bak" "$PF_CONF"; else rm -f "$PF_CONF"; fi
             return 1
         fi
     fi
@@ -459,7 +472,7 @@ apply_rules() {
     if ! pfctl -f "$PF_CONF"; then
         echo "错误：pfctl 加载新规则失败，正在恢复备份配置。"
         disarm_rollback
-        [ -n "$pf_bak" ] && cp "$pf_bak" "$PF_CONF"
+        if [ -n "$pf_bak" ]; then cp "$pf_bak" "$PF_CONF"; else rm -f "$PF_CONF"; fi
         if [ -n "$anchor_bak" ]; then cp "$anchor_bak" "$ANCHOR_FILE"; else rm -f "$ANCHOR_FILE"; fi
         pfctl -f "$PF_CONF" >/dev/null 2>&1 || echo "警告：恢复备份后 pfctl 加载仍失败，请手动检查。"
         echo "状态文件未改动。"
