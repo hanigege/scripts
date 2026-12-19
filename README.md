@@ -13,55 +13,30 @@ Most scripts are interactive server operation helpers for SSH key login, Alpine/
 
 ## 中文说明
 
-### Alpine root SSH 密钥管理
+### Linux 普通用户 SSH 一键加固
 
-文件：[`alpine_root_ssh_key_manage.sh`](./alpine_root_ssh_key_manage.sh)
+文件：[`linux_user_ssh_harden.sh`](./linux_user_ssh_harden.sh)
 
-适用于 Alpine Linux 的 root 账户 SSH 密钥登录管理。支持生成 ED25519 密钥、手动导入公钥、从 GitHub 导入公钥、编辑和查看 `authorized_keys`，并关闭密码及键盘交互认证、SSH 转发和 X11 转发。支持 `ChannelTimeout` 的 OpenSSH 版本会在 session 空闲 10 分钟后断开；旧版本只检测失联客户端。
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/hanigege/scripts/main/alpine_root_ssh_key_manage.sh -o /tmp/alpine_root_ssh_key_manage.sh && chmod +x /tmp/alpine_root_ssh_key_manage.sh && /tmp/alpine_root_ssh_key_manage.sh
-```
-
-### Alpine 普通用户 SSH 密钥管理
-
-文件：[`alpine_user_ssh_key_manage.sh`](./alpine_user_ssh_key_manage.sh)
-
-适用于 Alpine Linux 当前普通用户的 SSH 密钥登录管理。支持生成 ED25519 密钥、手动导入公钥、从 GitHub 导入公钥，只管理当前用户的 `~/.ssh/authorized_keys`，不会修改系统 SSH 配置。
+适用于 Debian/Ubuntu、Alpine 的普通用户 SSH 加固。新系统不许 root 登录、只有普通用户（云厂商默认 ubuntu/debian 等账号）时用这个：交互式输入 GitHub 用户名导入公钥（先列指纹确认）、改 SSH 端口（默认 `10521`，可改）、关密码登录、禁 root 登录、仅该普通用户可登录。普通用户直接运行，特权步骤内部 `sudo` 提权（该用户需有 sudo 权限）；关密码前硬校验公钥防锁死，新配置过 `sshd -t` 校验才替换。root 直接运行会拒绝并指路 `server_setup.sh`。
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/hanigege/scripts/main/alpine_user_ssh_key_manage.sh -o /tmp/alpine_user_ssh_key_manage.sh && chmod +x /tmp/alpine_user_ssh_key_manage.sh && /tmp/alpine_user_ssh_key_manage.sh
+curl -fsSL https://raw.githubusercontent.com/hanigege/scripts/main/linux_user_ssh_harden.sh -o /tmp/linux_user_ssh_harden.sh && bash /tmp/linux_user_ssh_harden.sh
 ```
 
-### Ubuntu SSH 密钥管理
+### FreeBSD SSH 一键加固
 
-文件：[`ubuntu_ssh_key_manage.sh`](./ubuntu_ssh_key_manage.sh)
+文件：[`freebsd_user_ssh_harden.sh`](./freebsd_user_ssh_harden.sh)
 
-适用于 Ubuntu/Debian 系统的 root SSH 密钥登录管理。支持生成 ED25519 密钥、导入现有公钥、从 GitHub 导入公钥，并禁用密码、键盘交互、SSH 转发和 X11 转发。支持 `ChannelTimeout` 的 OpenSSH 版本会在 session 空闲 10 分钟后断开；旧版本只检测失联客户端。应用前会校验 `sshd` 配置，并保留配置备份。
+适用于 FreeBSD 的 SSH 加固，交互式选登录用户：普通用户模式禁 root 登录、仅该用户公钥登录；root 模式 root 仅公钥登录。两种模式都从 GitHub 导入公钥（指纹确认）、改 SSH 端口（默认 `10521`，可改）、关密码登录。用系统自带 `fetch` 下载；root 运行可给任意用户配置，普通用户运行需 `sudo`（FreeBSD 默认无 sudo，没有就用 root 或面板 VNC 登录运行）。
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/hanigege/scripts/main/ubuntu_ssh_key_manage.sh -o /tmp/ubuntu_ssh_key_manage.sh && chmod +x /tmp/ubuntu_ssh_key_manage.sh && sudo /tmp/ubuntu_ssh_key_manage.sh
+fetch -o /tmp/freebsd_user_ssh_harden.sh https://raw.githubusercontent.com/hanigege/scripts/main/freebsd_user_ssh_harden.sh && sh /tmp/freebsd_user_ssh_harden.sh
 ```
 
-### FreeBSD root SSH 管理
 
-文件：[`freebsd_ssh_key_manage.sh`](./freebsd_ssh_key_manage.sh)
 
-适用于 FreeBSD root 账户的 SSH 登录模式管理。支持生成密钥、导入公钥、从 GitHub 导入公钥、查看/编辑 `authorized_keys`，也支持恢复到仅密码登录模式。密钥与密码模式均关闭 SSH 转发和 X11 转发。支持 `ChannelTimeout` 的 OpenSSH 版本会在 session 空闲 10 分钟后断开；旧版本只检测失联客户端。
 
-```sh
-fetch -o /tmp/freebsd_ssh_key_manage.sh https://raw.githubusercontent.com/hanigege/scripts/main/freebsd_ssh_key_manage.sh && chmod +x /tmp/freebsd_ssh_key_manage.sh && sh /tmp/freebsd_ssh_key_manage.sh
-```
 
-### FreeBSD 普通用户 SSH 管理
-
-文件：[`freebsd_user_ssh_manager.sh`](./freebsd_user_ssh_manager.sh)
-
-适用于 FreeBSD 普通用户的 SSH 登录管理。运行后先选择目标普通用户，再为该用户生成或导入公钥；脚本会禁用 root 登录和密码登录，并关闭 SSH 转发和 X11 转发。支持 `ChannelTimeout` 的 OpenSSH 版本会在 session 空闲 10 分钟后断开；旧版本只检测失联客户端。
-
-```sh
-fetch -o /tmp/freebsd_user_ssh_manager.sh https://raw.githubusercontent.com/hanigege/scripts/main/freebsd_user_ssh_manager.sh && chmod +x /tmp/freebsd_user_ssh_manager.sh && sh /tmp/freebsd_user_ssh_manager.sh
-```
 
 ### Debian/Ubuntu iptables 防火墙管理
 
@@ -97,7 +72,7 @@ curl -fsSL https://raw.githubusercontent.com/hanigege/scripts/main/Alpine_firewa
 
 文件：[`pf_manager.sh`](./pf_manager.sh)
 
-适用于 FreeBSD PF 的交互式防火墙管理工具。支持维护 TCP/UDP 开放端口、自动保留当前 SSH 端口、持久化黑名单、手动封禁/解封 IP，以及安装每日自动释放过期黑名单任务。
+适用于 FreeBSD PF 的交互式防火墙管理工具（已在 FreeBSD 15 真机全菜单实测）。规则放在独立 anchor 里，不冲掉原有 NAT/rdr 等规则；支持维护 TCP/UDP 开放端口（可限来源）、自动保留当前 SSH 端口且不可误关、持久化黑名单与手动封禁/解封、过期释放、pflog 拦截日志，以及每 10 分钟自动过期+落盘的 cron。首次接管、关端口、重置等危险变更带 120 秒自动回滚确认，防锁死。
 
 ```sh
 fetch -o /root/pf-manager.sh https://raw.githubusercontent.com/hanigege/scripts/main/pf_manager.sh && chmod 700 /root/pf-manager.sh && /root/pf-manager.sh
@@ -138,7 +113,7 @@ curl -fsSL https://raw.githubusercontent.com/hanigege/scripts/main/docker.sh -o 
 
 文件：[`server_setup.sh`](./server_setup.sh)
 
-交互式菜单，一键全部或分别安装：SSH（GitHub 公钥导入、改端口、安全加固）、tmux（安装+配置）、Neovim（安装+格式化配置）。支持 Debian/Ubuntu、Alpine，SSH 模块需 root。
+交互式菜单，一键全部或分别安装：系统基础（时区改 Asia/Shanghai、释放 53 端口）、SSH（GitHub 公钥导入、改端口默认 10521 可改、安全加固）、tmux（安装+配置）、Neovim（安装+格式化配置）、中文语言环境。支持 Debian/Ubuntu、Alpine。root 与普通用户均可运行：普通用户特权步骤内部 `sudo` 提权，SSH 公钥装该用户并禁 root 登录，tmux/Neovim 配置写该用户家目录；root 运行则公钥装 root。Alpine 新机先 `apk add bash curl`。
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/hanigege/scripts/main/server_setup.sh -o /tmp/server_setup.sh && bash /tmp/server_setup.sh
@@ -155,55 +130,30 @@ curl -fsSL https://raw.githubusercontent.com/hanigege/scripts/main/server_setup.
 
 ## English
 
-### Alpine root SSH key manager
+### Linux non-root SSH hardening
 
-File: [`alpine_root_ssh_key_manage.sh`](./alpine_root_ssh_key_manage.sh)
+File: [`linux_user_ssh_harden.sh`](./linux_user_ssh_harden.sh)
 
-Interactive SSH key manager for the Alpine Linux root account. It can generate an ED25519 key pair, import an existing public key, import keys from GitHub, edit/view `authorized_keys`, and disable password and keyboard-interactive login, forwarding, and X11. OpenSSH versions that support `ChannelTimeout` disconnect idle sessions after 10 minutes; older versions only detect unresponsive clients.
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/hanigege/scripts/main/alpine_root_ssh_key_manage.sh -o /tmp/alpine_root_ssh_key_manage.sh && chmod +x /tmp/alpine_root_ssh_key_manage.sh && /tmp/alpine_root_ssh_key_manage.sh
-```
-
-### Alpine user SSH key manager
-
-File: [`alpine_user_ssh_key_manage.sh`](./alpine_user_ssh_key_manage.sh)
-
-Interactive SSH key manager for the current non-root Alpine Linux user. It can generate an ED25519 key pair and import public keys manually or from GitHub. It only manages the current user's `~/.ssh/authorized_keys` and does not modify system SSH server settings.
+One-shot SSH hardening for a non-root Linux user (Debian/Ubuntu, Alpine), for systems where root login is disabled and only a regular account (e.g. the cloud default `ubuntu`/`debian`) is available. Interactively imports GitHub public keys (with fingerprint confirmation), changes the SSH port (default `10521`), disables password login, disables root login, and allows only that user. Run it as the regular user; privileged steps use `sudo` internally. It refuses to run as root and points to `server_setup.sh` instead.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/hanigege/scripts/main/alpine_user_ssh_key_manage.sh -o /tmp/alpine_user_ssh_key_manage.sh && chmod +x /tmp/alpine_user_ssh_key_manage.sh && /tmp/alpine_user_ssh_key_manage.sh
+curl -fsSL https://raw.githubusercontent.com/hanigege/scripts/main/linux_user_ssh_harden.sh -o /tmp/linux_user_ssh_harden.sh && bash /tmp/linux_user_ssh_harden.sh
 ```
 
-### Ubuntu SSH key manager
+### FreeBSD SSH hardening
 
-File: [`ubuntu_ssh_key_manage.sh`](./ubuntu_ssh_key_manage.sh)
+File: [`freebsd_user_ssh_harden.sh`](./freebsd_user_ssh_harden.sh)
 
-Interactive SSH key manager for Ubuntu/Debian servers. It can generate/import keys and harden `sshd_config` by disabling password and keyboard-interactive authentication, forwarding, and X11. OpenSSH versions that support `ChannelTimeout` disconnect idle sessions after 10 minutes; older versions only detect unresponsive clients. It validates the configuration and keeps a backup before applying changes.
+Interactive FreeBSD SSH hardening. Pick the login user: a regular user gets root login disabled and key-only access for that user; root gets key-only root login. Both modes import GitHub public keys (fingerprint confirmation), change the SSH port (default `10521`), and disable password login. Download with the built-in `fetch`; run as root to configure any user, or as a regular user with `sudo`.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/hanigege/scripts/main/ubuntu_ssh_key_manage.sh -o /tmp/ubuntu_ssh_key_manage.sh && chmod +x /tmp/ubuntu_ssh_key_manage.sh && sudo /tmp/ubuntu_ssh_key_manage.sh
+fetch -o /tmp/freebsd_user_ssh_harden.sh https://raw.githubusercontent.com/hanigege/scripts/main/freebsd_user_ssh_harden.sh && sh /tmp/freebsd_user_ssh_harden.sh
 ```
 
-### FreeBSD root SSH manager
 
-File: [`freebsd_ssh_key_manage.sh`](./freebsd_ssh_key_manage.sh)
 
-Interactive SSH login manager for the FreeBSD root account. It can generate/import keys, import keys from GitHub, view/edit `authorized_keys`, and switch back to password-only login if needed. Both modes disable forwarding and X11. OpenSSH versions that support `ChannelTimeout` disconnect idle sessions after 10 minutes; older versions only detect unresponsive clients.
 
-```sh
-fetch -o /tmp/freebsd_ssh_key_manage.sh https://raw.githubusercontent.com/hanigege/scripts/main/freebsd_ssh_key_manage.sh && chmod +x /tmp/freebsd_ssh_key_manage.sh && sh /tmp/freebsd_ssh_key_manage.sh
-```
 
-### FreeBSD user SSH manager
-
-File: [`freebsd_user_ssh_manager.sh`](./freebsd_user_ssh_manager.sh)
-
-Interactive SSH manager for a selected non-root FreeBSD user. It can generate/import keys for that user and apply a stricter policy that disables root and password login, forwarding, and X11. OpenSSH versions that support `ChannelTimeout` disconnect idle sessions after 10 minutes; older versions only detect unresponsive clients.
-
-```sh
-fetch -o /tmp/freebsd_user_ssh_manager.sh https://raw.githubusercontent.com/hanigege/scripts/main/freebsd_user_ssh_manager.sh && chmod +x /tmp/freebsd_user_ssh_manager.sh && sh /tmp/freebsd_user_ssh_manager.sh
-```
 
 ### Debian/Ubuntu iptables manager
 
@@ -239,7 +189,7 @@ curl -fsSL https://raw.githubusercontent.com/hanigege/scripts/main/Alpine_firewa
 
 File: [`pf_manager.sh`](./pf_manager.sh)
 
-Interactive PF firewall manager for FreeBSD. It keeps the current SSH TCP port open, manages TCP/UDP allowed ports, maintains a persistent blacklist, bans/unbans IPs, and can install a daily blacklist expiration cron job.
+Interactive PF firewall manager for FreeBSD (verified on a real FreeBSD 15 host). Rules live in a dedicated anchor without clobbering existing NAT/rdr rules; manages TCP/UDP allowed ports, always keeps the current SSH port open, maintains a persistent blacklist with ban/unban and expiry, pflog logging, and a 10-minute blacklist sync cron. Risky changes (first takeover, closing ports, reset) arm a 120-second auto-rollback unless confirmed.
 
 ```sh
 fetch -o /root/pf-manager.sh https://raw.githubusercontent.com/hanigege/scripts/main/pf_manager.sh && chmod 700 /root/pf-manager.sh && /root/pf-manager.sh
@@ -279,7 +229,7 @@ curl -fsSL https://raw.githubusercontent.com/hanigege/scripts/main/docker.sh -o 
 
 File: [`server_setup.sh`](./server_setup.sh)
 
-Interactive menu to install everything at once or separately: SSH (GitHub public key import, port change, hardening), tmux (install + config), Neovim (install + formatting config). Supports Debian/Ubuntu and Alpine; the SSH module needs root.
+Interactive menu to install everything at once or separately: system basics (Asia/Shanghai timezone, freeing port 53), SSH (GitHub public key import, port change, hardening), tmux, Neovim, and Chinese locale. Supports Debian/Ubuntu and Alpine. Runs as root or as a regular user (privileged steps use `sudo`; SSH keys go to that user with root login disabled, tmux/Neovim config goes to that user's home).
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/hanigege/scripts/main/server_setup.sh -o /tmp/server_setup.sh && bash /tmp/server_setup.sh
