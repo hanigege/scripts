@@ -72,7 +72,7 @@ curl -fsSL https://raw.githubusercontent.com/hanigege/scripts/main/Alpine_firewa
 
 文件：[`pf_manager.sh`](./pf_manager.sh)
 
-适用于 FreeBSD PF 的交互式防火墙管理工具（已在 FreeBSD 15 真机全菜单实测）。规则放在独立 anchor 里，不冲掉原有 NAT/rdr 等规则；支持维护 TCP/UDP 开放端口（可限来源）、自动保留当前 SSH 端口且不可误关、持久化黑名单与手动封禁/解封、过期释放、pflog 拦截日志，以及每 10 分钟自动过期+落盘的 cron。首次接管、关端口、重置等危险变更带 120 秒自动回滚确认，防锁死。
+适用于 FreeBSD PF 的交互式防火墙管理工具（已在 FreeBSD 15 真机全菜单实测）。规则放在独立 anchor 里，不冲掉原有 NAT/rdr 等规则；支持维护 TCP/UDP 开放端口（可限来源）、自动保留当前 SSH 端口且不可误关、持久化黑名单与手动封禁/解封、过期释放、pflog 拦截日志，以及每 10 分钟自动过期+落盘的 cron。菜单 13 集成 fail2ban（保护 SSH，封禁走 PF anchor 与手动黑名单分开，阈值可调）与白名单（常用出口 IP 不误封，同步 fail2ban ignoreip）。首次接管、关端口、重置等危险变更带 120 秒自动回滚确认，防锁死。
 
 ```sh
 fetch -o /root/pf-manager.sh https://raw.githubusercontent.com/hanigege/scripts/main/pf_manager.sh && chmod 700 /root/pf-manager.sh && /root/pf-manager.sh
@@ -189,7 +189,7 @@ curl -fsSL https://raw.githubusercontent.com/hanigege/scripts/main/Alpine_firewa
 
 File: [`pf_manager.sh`](./pf_manager.sh)
 
-Interactive PF firewall manager for FreeBSD (verified on a real FreeBSD 15 host). Rules live in a dedicated anchor without clobbering existing NAT/rdr rules; manages TCP/UDP allowed ports, always keeps the current SSH port open, maintains a persistent blacklist with ban/unban and expiry, pflog logging, and a 10-minute blacklist sync cron. Risky changes (first takeover, closing ports, reset) arm a 120-second auto-rollback unless confirmed.
+Interactive PF firewall manager for FreeBSD (verified on a real FreeBSD 15 host). Rules live in a dedicated anchor without clobbering existing NAT/rdr rules; manages TCP/UDP allowed ports, always keeps the current SSH port open, maintains a persistent blacklist with ban/unban and expiry, pflog logging, a 10-minute blacklist sync cron, plus menu 13 fail2ban integration (SSH protection, PF-anchor bans separate from the manual blacklist, tunable thresholds) and a whitelist synced to fail2ban ignoreip. Risky changes (first takeover, closing ports, reset) arm a 120-second auto-rollback unless confirmed.
 
 ```sh
 fetch -o /root/pf-manager.sh https://raw.githubusercontent.com/hanigege/scripts/main/pf_manager.sh && chmod 700 /root/pf-manager.sh && /root/pf-manager.sh
