@@ -20,13 +20,22 @@
 #       udp 20000-20100
 #       tcp 8443 203.0.113.0/24
 # 黑名单文件 /etc/pf_blacklist.txt（anchor 内 table <blacklist> 的持久化副本）
+# 白名单文件 /etc/pf_whitelist.txt：表内 IP 的 SSH 流量在黑名单之前放行，
+# 同时写入 fail2ban ignoreip，手动封禁/overload/fail2ban 都不会误封。
+# fail2ban（菜单 13）：保护 SSH，封禁走 pf anchor f2b/*（与手动黑名单分开，
+# 互不打架）；阈值存 /etc/pf_fail2ban.conf，生成 jail.local。
 #
-# 已在 FreeBSD 15.0 真机全菜单实测（2026-12-19，232 主机）。
+# 已在 FreeBSD 15.0/15.1 真机全菜单实测（2026-12-19，232 主机，含 fail2ban）。
 
 set -u
 
 STATE_FILE="/etc/pf_ports.list"
 BLACKLIST_FILE="/etc/pf_blacklist.txt"
+WHITELIST_FILE="/etc/pf_whitelist.txt"
+F2B_SETTINGS="/etc/pf_fail2ban.conf"
+F2B_JAIL="/usr/local/etc/fail2ban/jail.local"
+F2B_MARK_BEGIN="# >>> pf_manager fail2ban anchor >>>"
+F2B_MARK_END="# <<< pf_manager fail2ban anchor <<<"
 PF_CONF="/etc/pf.conf"
 ANCHOR_NAME="pf_manager"
 ANCHOR_FILE="/etc/pf_manager.conf"
@@ -244,7 +253,8 @@ cron_installed() {
 ensure_base_files() {
     [ -f "$STATE_FILE" ] || : > "$STATE_FILE" || { echo "错误：无法创建 $STATE_FILE。"; return 1; }
     [ -f "$BLACKLIST_FILE" ] || : > "$BLACKLIST_FILE" || { echo "错误：无法创建 $BLACKLIST_FILE。"; return 1; }
-    chmod 600 "$STATE_FILE" "$BLACKLIST_FILE" 2>/dev/null || true
+    [ -f "$WHITELIST_FILE" ] || : > "$WHITELIST_FILE" || { echo "错误：无法创建 $WHITELIST_FILE。"; return 1; }
+    chmod 600 "$STATE_FILE" "$BLACKLIST_FILE" "$WHITELIST_FILE" 2>/dev/null || true
 }
 
 # ---------- 状态文件 ----------
@@ -303,7 +313,12 @@ write_anchor_rules() {
     {
         echo "# 由 pf_manager.sh 生成，请勿手改（改端口请用脚本菜单）"
         echo "table <blacklist> persist file \"$BLACKLIST_FILE\""
+        echo "table <whitelist> persist file \"$WHITELIST_FILE\""
         echo "pass in quick on lo0 all"
+        for sp in $ssh_ports; do
+            echo "# 白名单 SSH 在黑名单之前放行，防误封自己"
+            echo "pass in quick proto tcp from <whitelist> to any port $sp flags S/SA keep state"
+        done
         echo "block in log quick from <blacklist> to any"
         echo "block in log all"
         echo "pass out all keep state"
@@ -723,6 +738,10 @@ ban_ip() {
         echo "错误：IP 或 CIDR 格式无效（/0 不允许）。"
         return 1
     fi
+    if [ -f "$WHITELIST_FILE" ] && grep -qxF "$ip" "$WHITELIST_FILE"; then
+        echo "错误：$ip 在白名单里，先用菜单 13 移出白名单再封禁。"
+        return 1
+    fi
     if covers_ssh_source "$ip"; then
         echo "错误：该地址覆盖当前 SSH 来源 IP，封禁会导致自己掉线，已拒绝。"
         return 1
@@ -827,6 +846,230 @@ enable_pflog() {
 # ---------- 主菜单（启动不 apply、不接管，只读探测） ----------
 
 echo "=== FreeBSD PF 防火墙管理 ==="
+
+# ---------- fail2ban（菜单 13） ----------
+
+f2b_installed() { command -v fail2ban-client >/dev/null 2>&1; }
+f2b_running() { f2b_installed && fail2ban-client ping >/dev/null 2>&1; }
+
+# 读阈值设置，缺失用默认：5 次失败 / 10 分钟窗口 / 封 1 小时
+f2b_load_settings() {
+    F2B_MAXRETRY=5; F2B_FINDTIME=600; F2B_BANTIME=3600
+    [ -f "$F2B_SETTINGS" ] || return 0
+    v="$(awk -F= '$1=="maxretry"{print $2}' "$F2B_SETTINGS")"; [ -n "$v" ] && F2B_MAXRETRY="$v"
+    v="$(awk -F= '$1=="findtime"{print $2}' "$F2B_SETTINGS")"; [ -n "$v" ] && F2B_FINDTIME="$v"
+    v="$(awk -F= '$1=="bantime"{print $2}' "$F2B_SETTINGS")"; [ -n "$v" ] && F2B_BANTIME="$v"
+}
+
+f2b_save_settings() {
+    printf 'maxretry=%s\nfindtime=%s\nbantime=%s\n' "$F2B_MAXRETRY" "$F2B_FINDTIME" "$F2B_BANTIME" > "$F2B_SETTINGS" \
+        && chmod 600 "$F2B_SETTINGS"
+}
+
+# 生成 jail.local：只保护 SSH，封禁走 pf，ignoreip 带白名单
+f2b_write_jail() {
+    f2b_load_settings
+    ensure_base_files || return 1
+    ssh_csv="$(get_ssh_ports | tr '\n' ',' | sed 's/,$//')"
+    ignore="127.0.0.1/8 ::1"
+    while read -r wip; do
+        [ -n "$wip" ] && ignore="$ignore $wip"
+    done < "$WHITELIST_FILE"
+    mkdir -p "$(dirname "$F2B_JAIL")" || return 1
+    cat > "$F2B_JAIL" <<EOF
+# 由 pf_manager.sh 生成，请勿手改（改阈值/白名单请用脚本菜单 13）
+[DEFAULT]
+ignoreip = $ignore
+bantime = $F2B_BANTIME
+findtime = $F2B_FINDTIME
+maxretry = $F2B_MAXRETRY
+backend = polling
+
+[sshd]
+enabled = true
+port = $ssh_csv
+filter = sshd
+logpath = /var/log/auth.log
+action = pf
+EOF
+}
+
+# pf.conf 里在 pf_manager anchor 之前插入 f2b anchor 引用（封禁规则先于放行评估）
+f2b_ensure_anchor() {
+    grep -qF "$F2B_MARK_BEGIN" "$PF_CONF" 2>/dev/null && return 0
+    tmp="${PF_CONF}.tmp.$$"
+    awk -v mb="$F2B_MARK_BEGIN" -v me="$F2B_MARK_END" -v pm="$MARK_BEGIN" '
+        $0 == pm && !done { print mb; print "anchor \"f2b/*\""; print me; done=1 }
+        { print }
+        END { if (!done) { print mb; print "anchor \"f2b/*\""; print me } }
+    ' "$PF_CONF" > "$tmp" || { rm -f "$tmp"; return 1; }
+    if ! pfctl -nf "$tmp"; then
+        echo "错误：加入 fail2ban anchor 后 pf.conf 语法检查失败，未改动。"
+        rm -f "$tmp"; return 1
+    fi
+    bak="$(backup_file "$PF_CONF")"; [ -n "$bak" ] && echo "已备份 $PF_CONF 到 $bak"
+    mv "$tmp" "$PF_CONF" && pfctl -f "$PF_CONF"
+}
+
+f2b_enable() {
+    if ! is_managed; then
+        echo "PF 尚未接管，先完成首次接管（默认仅放行 SSH）再启用 fail2ban。"
+        apply_rules "$STATE_FILE" yes || return 1
+    fi
+    if ! f2b_installed; then
+        echo "安装 fail2ban（pkg）..."
+        env ASSUME_ALWAYS_YES=yes IGNORE_OSVERSION=yes pkg install -y fail2ban \
+            || { echo "错误：pkg 安装 fail2ban 失败。"; return 1; }
+    fi
+    f2b_write_jail || { echo "错误：写 $F2B_JAIL 失败。"; return 1; }
+    f2b_ensure_anchor || return 1
+    sysrc fail2ban_enable="YES" >/dev/null || echo "警告：sysrc fail2ban_enable 设置失败，请手动确认开机启用。"
+    if f2b_running; then
+        service fail2ban restart || { echo "错误：fail2ban 重启失败，看 /var/log/fail2ban.log。"; return 1; }
+    else
+        service fail2ban start || { echo "错误：fail2ban 启动失败，看 /var/log/fail2ban.log。"; return 1; }
+    fi
+    sleep 2
+    if f2b_running; then
+        f2b_load_settings
+        printf "%sfail2ban 已启用：SSH %s 次失败/%s 秒内触发封禁 %s 秒，封禁走 PF。%s\n" \
+            "$GREEN" "$F2B_MAXRETRY" "$F2B_FINDTIME" "$F2B_BANTIME" "$RESET"
+        fail2ban-client status sshd 2>/dev/null | sed 's/^/  /'
+    else
+        echo "错误：fail2ban 未能正常运行，看 /var/log/fail2ban.log。"
+        return 1
+    fi
+}
+
+f2b_disable() {
+    confirm "停用 fail2ban（已封禁的 IP 会随之释放，手动黑名单不受影响）？" || { echo "已取消。"; return 0; }
+    service fail2ban stop 2>/dev/null || true
+    sysrc fail2ban_enable="NO" >/dev/null 2>&1 || true
+    echo "fail2ban 已停用并取消开机启用。配置保留，重新启用选菜单 13-1。"
+}
+
+f2b_status() {
+    if ! f2b_installed; then echo "fail2ban 未安装，选菜单 13-1 启用。"; return 0; fi
+    if ! f2b_running; then echo "fail2ban 已安装但未运行，选菜单 13-1 启用。"; return 0; fi
+    f2b_load_settings
+    echo "阈值：$F2B_MAXRETRY 次失败 / $F2B_FINDTIME 秒窗口 / 封禁 $F2B_BANTIME 秒"
+    fail2ban-client status sshd 2>/dev/null
+    echo "PF 中 fail2ban 封禁表："
+    pfctl -a 'f2b/sshd' -t f2b-sshd -T show 2>/dev/null | sed 's/^/  /' || echo "  （空）"
+    echo "手动黑名单（与 fail2ban 分开）："
+    pfctl -a "$ANCHOR_NAME" -t blacklist -T show 2>/dev/null | sed 's/^/  /' || echo "  （空）"
+}
+
+f2b_unban() {
+    f2b_running || { echo "fail2ban 未运行。"; return 1; }
+    printf "请输入要解封的 IP: "
+    read -r ip || return 1
+    is_ip_or_cidr "$ip" || { echo "错误：IP 格式无效。"; return 1; }
+    if fail2ban-client set sshd unbanip "$ip" >/dev/null 2>&1; then
+        echo "已从 fail2ban 解封：$ip（手动黑名单如有需另用菜单 7）"
+    else
+        echo "$ip 不在 fail2ban 封禁名单里，未改动。"
+    fi
+}
+
+f2b_settings_menu() {
+    f2b_load_settings
+    echo "当前：maxretry=$F2B_MAXRETRY findtime=$F2B_FINDTIME 秒 bantime=$F2B_BANTIME 秒"
+    printf "失败次数阈值 maxretry [%s]: " "$F2B_MAXRETRY"; read -r v || return 1
+    [ -n "$v" ] && F2B_MAXRETRY="$v"
+    printf "统计窗口 findtime 秒 [%s]: " "$F2B_FINDTIME"; read -r v || return 1
+    [ -n "$v" ] && F2B_FINDTIME="$v"
+    printf "封禁时长 bantime 秒 [%s]: " "$F2B_BANTIME"; read -r v || return 1
+    [ -n "$v" ] && F2B_BANTIME="$v"
+    case "$F2B_MAXRETRY" in *[!0-9]*|'') echo "错误：maxretry 必须是正整数，未保存。"; return 1;; esac
+    case "$F2B_FINDTIME" in *[!0-9]*|'') echo "错误：findtime 必须是正整数，未保存。"; return 1;; esac
+    case "$F2B_BANTIME" in *[!0-9]*|'') echo "错误：bantime 必须是正整数，未保存。"; return 1;; esac
+    [ "$F2B_MAXRETRY" -ge 1 ] && [ "$F2B_FINDTIME" -ge 10 ] && [ "$F2B_BANTIME" -ge 10 ] \
+        || { echo "错误：数值太小（maxretry>=1，findtime/bantime>=10），未保存。"; return 1; }
+    f2b_save_settings || { echo "错误：保存设置失败。"; return 1; }
+    echo "已保存：$F2B_MAXRETRY 次 / $F2B_FINDTIME 秒窗口 / 封 $F2B_BANTIME 秒"
+    if f2b_running; then
+        f2b_write_jail && service fail2ban restart >/dev/null 2>&1 \
+            && echo "fail2ban 已按新阈值重启。" || echo "警告：fail2ban 重启失败，看 /var/log/fail2ban.log。"
+    fi
+}
+
+# 白名单变更后：重载 PF anchor 表 + 同步 fail2ban ignoreip
+whitelist_apply() {
+    sort -u "$WHITELIST_FILE" > "${WHITELIST_FILE}.tmp.$$" && mv "${WHITELIST_FILE}.tmp.$$" "$WHITELIST_FILE"
+    chmod 600 "$WHITELIST_FILE" 2>/dev/null || true
+    if is_managed && pf_is_enabled; then
+        apply_rules "$STATE_FILE" no || return 1
+    fi
+    if f2b_running; then
+        f2b_write_jail && service fail2ban restart >/dev/null 2>&1 \
+            && echo "fail2ban ignoreip 已同步。" || echo "警告：fail2ban 同步重启失败，看 /var/log/fail2ban.log。"
+    fi
+}
+
+whitelist_add() {
+    ensure_base_files || return 1
+    printf "请输入要加入白名单的 IP 或 CIDR（你的常用出口）: "
+    read -r ip || return 1
+    is_ip_or_cidr "$ip" || { echo "错误：IP 或 CIDR 格式无效（/0 不允许）。"; return 1; }
+    if grep -qxF "$ip" "$WHITELIST_FILE"; then echo "$ip 已在白名单里。"; return 0; fi
+    echo "$ip" >> "$WHITELIST_FILE" || { echo "错误：写入白名单失败。"; return 1; }
+    # 若正被封着，顺手解掉两边
+    pfctl -a "$ANCHOR_NAME" -t blacklist -T delete "$ip" >/dev/null 2>&1 && sync_blacklist
+    f2b_running && fail2ban-client set sshd unbanip "$ip" >/dev/null 2>&1
+    whitelist_apply || return 1
+    echo "已加入白名单：$ip（SSH 不会被手动封禁/overload/fail2ban 误封）"
+}
+
+whitelist_remove() {
+    ensure_base_files || return 1
+    echo "当前白名单："
+    if [ -s "$WHITELIST_FILE" ]; then sed 's/^/  /' "$WHITELIST_FILE"; else echo "  （空）"; return 0; fi
+    printf "请输入要移出的 IP 或 CIDR（回车取消）: "
+    read -r ip || return 1
+    [ -n "$ip" ] || { echo "已取消。"; return 0; }
+    grep -qxF "$ip" "$WHITELIST_FILE" || { echo "$ip 不在白名单里，未改动。"; return 1; }
+    grep -vxF "$ip" "$WHITELIST_FILE" > "${WHITELIST_FILE}.tmp.$$" \
+        && mv "${WHITELIST_FILE}.tmp.$$" "$WHITELIST_FILE"
+    whitelist_apply || return 1
+    echo "已移出白名单：$ip"
+}
+
+fail2ban_menu() {
+    while :; do
+        echo ""
+        echo "--- fail2ban / 白名单 ---"
+        if f2b_running; then
+            printf "状态：%s运行中%s\n" "$GREEN" "$RESET"
+        elif f2b_installed; then
+            echo "状态：已安装未运行"
+        else
+            echo "状态：未安装"
+        fi
+        echo "1. 启用 fail2ban（装包+配置+开机启用，保护 SSH）"
+        echo "2. 停用 fail2ban"
+        echo "3. 查看封禁名单（fail2ban + 手动黑名单）"
+        echo "4. 解封 IP（fail2ban）"
+        echo "5. 设置阈值（失败次数/窗口/封禁时长）"
+        echo "6. 白名单：添加 IP"
+        echo "7. 白名单：查看/移出 IP"
+        echo "0. 返回主菜单"
+        printf "请选择 [0-7]: "
+        read -r sub || return 0
+        case "$sub" in
+            1) f2b_enable ;;
+            2) f2b_disable ;;
+            3) f2b_status ;;
+            4) f2b_unban ;;
+            5) f2b_settings_menu ;;
+            6) whitelist_add ;;
+            7) whitelist_remove ;;
+            0) return 0 ;;
+            *) echo "无效选项。" ;;
+        esac
+    done
+}
+
 if ! is_managed; then
     echo "提示：尚未接管 PF。查看类操作可直接用；首次变更时会先说明并确认接管。"
 elif ! pf_is_enabled; then
@@ -852,8 +1095,9 @@ while :; do
     fi
     echo "11. 启用/查看拦截日志 pflog"
     echo "12. 查看当前生效规则"
+    echo "13. fail2ban / 白名单管理"
     echo "0. 退出"
-    printf "请选择操作 [0-12]: "
+    printf "请选择操作 [0-13]: "
     read -r choice || exit 0
 
     case "$choice" in
@@ -869,6 +1113,7 @@ while :; do
         10) toggle_cron ;;
         11) enable_pflog ;;
         12) view_rules ;;
+        13) fail2ban_menu ;;
         0) exit 0 ;;
         *) echo "无效选项。" ;;
     esac
