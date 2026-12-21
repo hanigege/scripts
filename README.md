@@ -93,7 +93,7 @@ curl -fsSL https://raw.githubusercontent.com/hanigege/scripts/main/docker.sh -o 
 
 文件：[`server_setup.sh`](./server_setup.sh)
 
-交互式菜单，一键全部或分别安装：系统基础（时区改 Asia/Shanghai、释放 53 端口）、SSH（GitHub 公钥导入、改端口默认 10521 可改、安全加固）、tmux（安装+配置）、Neovim（安装+格式化配置）、中文语言环境。支持 Debian/Ubuntu、Alpine。root 与普通用户均可运行：普通用户特权步骤内部 `sudo` 提权，SSH 公钥装该用户并禁 root 登录，tmux/Neovim 配置写该用户家目录；root 运行则公钥装 root。Alpine 新机先 `apk add bash curl`。
+交互式菜单，一键全部或分别安装：系统基础（时区改 Asia/Shanghai、释放 53 端口）、SSH（GitHub 公钥导入、改端口默认 10521 可改、安全加固）、tmux（安装+配置）、Neovim（安装+格式化配置）、中文语言环境、swap 虚拟内存（菜单 7：自检物理内存/磁盘/现有 swap 给推荐档，口径 ≤1G 内存给 2G、2G 给 2G、4G 给 4G、≥8G 封顶 4G，磁盘不足拦截，fstab 持久化，swappiness=10，添加/改大小/查看/删除闭环；不含在一键全部里，大小需人选）。支持 Debian/Ubuntu、Alpine。root 与普通用户均可运行：普通用户特权步骤内部 `sudo` 提权，SSH 公钥装该用户并禁 root 登录，tmux/Neovim 配置写该用户家目录；root 运行则公钥装 root。Alpine 新机先 `apk add bash curl`。
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/hanigege/scripts/main/server_setup.sh -o /tmp/server_setup.sh && bash /tmp/server_setup.sh

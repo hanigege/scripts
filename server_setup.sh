@@ -751,6 +751,181 @@ setup_locale() {
     say "中文语言环境完成：系统默认 LANG=zh_CN.UTF-8，重新登录后中文文件名正常显示"
 }
 
+# ---------- swap 虚拟内存：自检推荐 + 增删改查 ----------
+SWAP_FILE="/swapfile"
+SWAP_SYSCTL="/etc/sysctl.d/99-server-setup-swap.conf"
+
+swap_mem_mb() { awk '/^MemTotal:/{printf "%d", $2/1024}' /proc/meminfo 2>/dev/null; }
+swap_total_mb() { awk '/^SwapTotal:/{printf "%d", $2/1024}' /proc/meminfo 2>/dev/null; }
+swap_disk_avail_mb() { df -Pm / 2>/dev/null | awk 'NR==2{print $4}'; }
+swap_recommend_mb() {
+    # 口径：小内存多给（防 OOM），大内存封顶 4G（不做休眠用途）
+    # ≤1G 内存→2G；2G→2G；4G→4G；≥8G→4G
+    local mem="$1"
+    if [ "$mem" -le 1024 ]; then echo 2048
+    elif [ "$mem" -le 2048 ]; then echo 2048
+    elif [ "$mem" -le 4096 ]; then echo 4096
+    else echo 4096; fi
+}
+swap_managed_mb() {
+    [ -f "$SWAP_FILE" ] || { echo 0; return; }
+    local bytes
+    bytes="$($SUDO stat -c %s "$SWAP_FILE" 2>/dev/null || stat -c %s "$SWAP_FILE" 2>/dev/null || echo 0)"
+    echo $((bytes / 1048576))
+}
+swap_status() {
+    local mem total avail rec managed
+    mem="$(swap_mem_mb)"; total="$(swap_total_mb)"; avail="$(swap_disk_avail_mb)"
+    rec="$(swap_recommend_mb "$mem")"; managed="$(swap_managed_mb)"
+    say "物理内存：${mem}MB；磁盘可用：${avail}MB"
+    if [ "$total" -gt 0 ]; then
+        say "现有 swap：共 ${total}MB"
+        cat /proc/swaps 2>/dev/null | tail -n +2 | while read -r f _t s _u _p; do
+            say "  - $f（$((s / 1024))MB）"
+        done
+    else
+        say "现有 swap：无"
+    fi
+    [ "$managed" -gt 0 ] && say "本脚本管理的 $SWAP_FILE：${managed}MB"
+    say "推荐大小：${rec}MB（口径：≤1G 内存给 2G，2G 给 2G，4G 给 4G，≥8G 封顶 4G；不含休眠用途）"
+    if [ "$avail" -lt $((rec + 1024)) ]; then
+        warn "磁盘可用空间不足以放推荐大小并留 1G 余量，请选更小的档或先清理磁盘"
+    fi
+}
+
+swap_apply_swappiness() {
+    # swappiness=10：优先用物理内存，swap 只作防 OOM 兜底
+    if [ -d /etc/sysctl.d ]; then
+        echo "vm.swappiness=10" | $SUDO tee "$SWAP_SYSCTL" >/dev/null
+    else
+        $SUDO grep -q "server-setup swap" /etc/sysctl.conf 2>/dev/null \
+            || echo "vm.swappiness=10 # server-setup swap" | $SUDO tee -a /etc/sysctl.conf >/dev/null
+    fi
+    $SUDO sysctl -w vm.swappiness=10 >/dev/null 2>&1 || true
+}
+
+swap_create() { # $1=size_mb
+    local size_mb="$1" avail fstype
+    avail="$(swap_disk_avail_mb)"
+    if [ "$avail" -lt $((size_mb + 1024)) ]; then
+        err "磁盘可用 ${avail}MB，不够放 ${size_mb}MB swap 并留 1G 余量，已拦截，未做修改"
+        return 1
+    fi
+    # 已有本脚本 swapfile 且在用：先停用再重建（改大小）
+    if grep -q "^$SWAP_FILE " /proc/swaps 2>/dev/null; then
+        say "停用现有 $SWAP_FILE 以重建…"
+        $SUDO swapoff "$SWAP_FILE" || { err "swapoff 失败（内存太紧换不回来），未做修改"; return 1; }
+    fi
+    $SUDO rm -f "$SWAP_FILE"
+    fstype="$(df -PT / 2>/dev/null | awk 'NR==2{print $2}')"
+    if [ "$fstype" = "btrfs" ]; then
+        # btrfs 上 swapfile 需关 COW
+        $SUDO touch "$SWAP_FILE" && $SUDO chattr +C "$SWAP_FILE" 2>/dev/null || true
+        $SUDO dd if=/dev/zero of="$SWAP_FILE" bs=1M count="$size_mb" status=none || { err "创建 swap 文件失败"; return 1; }
+    elif command -v fallocate >/dev/null 2>&1; then
+        $SUDO fallocate -l "${size_mb}M" "$SWAP_FILE" 2>/dev/null \
+            || $SUDO dd if=/dev/zero of="$SWAP_FILE" bs=1M count="$size_mb" status=none \
+            || { err "创建 swap 文件失败"; return 1; }
+    else
+        $SUDO dd if=/dev/zero of="$SWAP_FILE" bs=1M count="$size_mb" status=none || { err "创建 swap 文件失败"; return 1; }
+    fi
+    $SUDO chmod 600 "$SWAP_FILE"
+    $SUDO mkswap "$SWAP_FILE" >/dev/null || { err "mkswap 失败"; $SUDO rm -f "$SWAP_FILE"; return 1; }
+    $SUDO swapon "$SWAP_FILE" || { err "swapon 失败（文件系统可能不支持 swapfile）"; return 1; }
+    # fstab 持久化（去重后写入）
+    backup_file /etc/fstab
+    $SUDO sed -i "\|^$SWAP_FILE |d" /etc/fstab
+    echo "$SWAP_FILE none swap sw 0 0" | $SUDO tee -a /etc/fstab >/dev/null
+    swap_apply_swappiness
+    if grep -q "^$SWAP_FILE " /proc/swaps; then
+        say "swap 已启用：$SWAP_FILE ${size_mb}MB，重启自动挂载，swappiness=10"
+        swap_status
+    else
+        err "swapon 后未在 /proc/swaps 看到 $SWAP_FILE，请检查"
+        return 1
+    fi
+}
+
+swap_add() {
+    local mem rec managed total choice size_mb
+    mem="$(swap_mem_mb)"; rec="$(swap_recommend_mb "$mem")"
+    managed="$(swap_managed_mb)"; total="$(swap_total_mb)"
+    swap_status
+    if [ "$managed" -gt 0 ]; then
+        say "已有本脚本管理的 swap（${managed}MB），继续将按新大小重建（改大小）。"
+    elif [ "$total" -gt 0 ]; then
+        warn "已有非本脚本的 swap（分区或其它文件），再加文件 swap 会叠加；不需要就选 0 跳过。"
+    fi
+    cat <<EOF
+选择 swap 大小：
+  1) 推荐 ${rec}MB
+  2) 1G
+  3) 2G
+  4) 4G
+  5) 8G
+  6) 自定义（输入 MB 数）
+  0) 跳过/取消
+EOF
+    read -r -p "输入选项: " choice || return 0
+    case "$choice" in
+        1) size_mb="$rec" ;;
+        2) size_mb=1024 ;;
+        3) size_mb=2048 ;;
+        4) size_mb=4096 ;;
+        5) size_mb=8192 ;;
+        6)
+            read -r -p "输入大小（MB，如 1536）: " size_mb || return 0
+            case "$size_mb" in ''|*[!0-9]*) err "大小必须是数字（MB）"; return 1 ;; esac
+            ;;
+        0) say "已跳过，未做修改。"; return 0 ;;
+        *) warn "无效选项"; return 1 ;;
+    esac
+    if [ "$size_mb" -lt 128 ]; then err "swap 太小没意义（至少 128MB）"; return 1; fi
+    swap_create "$size_mb"
+}
+
+swap_delete() {
+    local managed
+    managed="$(swap_managed_mb)"
+    if [ "$managed" -eq 0 ]; then
+        say "没有本脚本管理的 $SWAP_FILE，无可删除（系统自带 swap 分区不在本脚本管理范围）。"
+        return 0
+    fi
+    read -r -p "删除 $SWAP_FILE（${managed}MB）并移除 fstab 记录？[y/N] " ans || return 0
+    case "$ans" in y|Y) ;; *) say "已取消。"; return 0 ;; esac
+    if grep -q "^$SWAP_FILE " /proc/swaps 2>/dev/null; then
+        $SUDO swapoff "$SWAP_FILE" || { err "swapoff 失败（内存太紧），未删除"; return 1; }
+    fi
+    backup_file /etc/fstab
+    $SUDO sed -i "\|^$SWAP_FILE |d" /etc/fstab
+    $SUDO rm -f "$SWAP_FILE"
+    $SUDO rm -f "$SWAP_SYSCTL"
+    say "已删除 $SWAP_FILE 及 fstab 记录（swappiness 运行时值保持到重启）。"
+    swap_status
+}
+
+setup_swap() {
+    ensure_privilege || return 1
+    while true; do
+        cat <<'MENU'
+
+swap 虚拟内存：
+  1) 添加 / 改大小（自检内存磁盘，给推荐档）
+  2) 查看现状
+  3) 删除本脚本的 swap
+  0) 返回主菜单
+MENU
+        read -r -p "输入选项: " sub || return 0
+        case "$sub" in
+            1) swap_add ;;
+            2) swap_status ;;
+            3) swap_delete ;;
+            0) return 0 ;;
+            *) warn "无效选项" ;;
+        esac
+    done
+}
+
 # ---------- 菜单 ----------
 detect_os
 say "新机器初始化（系统: $OS_ID，目标用户: $TARGET_USER）"
@@ -764,6 +939,7 @@ while true; do
   4) Neovim 安装与配置
   5) 中文语言环境（zh_CN.UTF-8，防中文文件名乱码）
   6) 系统基础：上海时区 + 释放 53 端口（关 resolved stub 监听）
+  7) swap 虚拟内存：自检推荐 + 添加/改大小/删除
   0) 退出
 MENU
     read -r -p "输入选项: " choice || break
@@ -774,6 +950,7 @@ MENU
         4) setup_nvim ;;
         5) setup_locale ;;
         6) setup_system ;;
+        7) setup_swap ;;
         0) break ;;
         *) warn "无效选项" ;;
     esac
