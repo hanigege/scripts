@@ -479,6 +479,10 @@ tune_status() {
     say "  Sendmail：sendmail_enable=$_sm（NONE 为已禁用）"
     _defer="$(sysctl -n vm.disable_swapspace_pageouts 2>/dev/null || echo ?)"
     say "  vm.disable_swapspace_pageouts：$_defer（1 为减少 swap 换出）"
+    say "  崩溃转储 dumpdev：$(sysrc -n dumpdev 2>/dev/null || echo 未设置)（NO 为已关）"
+    say "  NTP 时间同步：$(sysrc -n ntpd_enable 2>/dev/null || echo 未设置)（YES 为已开）"
+    say "  时区：$(readlink /etc/localtime 2>/dev/null | sed 's|.*/zoneinfo/||' || echo 未知)"
+    say "  moused/mixer：$(sysrc -n moused_enable 2>/dev/null || echo 未设置)/$(sysrc -n mixer_enable 2>/dev/null || echo 未设置)（NO 或未设置为已关）"
 }
 tune_tty() {
     if ! grep -qE '^ttyv[1-7].*[[:space:]]on[[:space:]]' /etc/ttys; then
@@ -532,27 +536,78 @@ tune_defer_swap() {
         || echo "vm.disable_swapspace_pageouts=1" | $SUDO tee -a /etc/sysctl.conf >/dev/null
     say "已设 vm.disable_swapspace_pageouts=1（低负载时减少 swap 换出；高负载不确定可不设）。"
 }
+tune_dumpdev() {
+    if [ "$(sysrc -n dumpdev 2>/dev/null)" = "NO" ]; then
+        say "崩溃转储已关（dumpdev=NO）。"; return 0
+    fi
+    $SUDO sysrc dumpdev="NO" >/dev/null
+    say "已关崩溃转储（dumpdev=NO，重启生效，小磁盘不被 core dump 占满）。"
+}
+tune_ntpd() {
+    if [ "$(sysrc -n ntpd_enable 2>/dev/null)" = "YES" ]; then
+        say "NTP 时间同步已开。"; return 0
+    fi
+    $SUDO sysrc ntpd_enable="YES" >/dev/null
+    $SUDO service ntpd start >/dev/null 2>&1 || $SUDO service ntpd restart >/dev/null 2>&1 || true
+    say "已开 NTP 时间同步（时间不准会影响证书、日志和封禁判断）。"
+}
+tune_timezone() {
+    _cur="$(readlink /etc/localtime 2>/dev/null | sed 's|.*/zoneinfo/||')"
+    if [ "$_cur" = "Asia/Shanghai" ]; then
+        say "时区已是 Asia/Shanghai。"; return 0
+    fi
+    if [ -f /usr/share/zoneinfo/Asia/Shanghai ]; then
+        $SUDO cp /usr/share/zoneinfo/Asia/Shanghai /etc/localtime
+        say "时区已设为 Asia/Shanghai（当前时间：$(date '+%Y-%m-%d %H:%M:%S %Z')）。"
+    else
+        warn "找不到 /usr/share/zoneinfo/Asia/Shanghai，时区未改。"
+        return 1
+    fi
+}
+tune_desktop_residue() {
+    _changed=0
+    for _svc in moused mixer; do
+        if [ "$(sysrc -n ${_svc}_enable 2>/dev/null)" = "YES" ]; then
+            $SUDO sysrc ${_svc}_enable="NO" >/dev/null
+            $SUDO service $_svc stop >/dev/null 2>&1 || true
+            _changed=1
+        fi
+    done
+    if [ "$_changed" = "1" ]; then
+        say "已关 moused/mixer（VPS 用不上鼠标和声卡）。"
+    else
+        say "moused/mixer 本来就没开。"
+    fi
+}
 setup_tuning() {
     while true; do
         echo ""
         echo "系统优化（最小化调优提炼，cron/syslogd 按文章建议保留不关）："
-        echo "  1) 一键全部推荐（下面 2-6）"
+        echo "  1) 一键全部推荐（下面 2-10）"
         echo "  2) 关闭多余 TTY（保留 ttyv0 救援）"
         echo "  3) pkg 自动清理缓存（AUTOCLEAN）"
         echo "  4) tmpfs 加速 /var/cache/pkg（200M）"
         echo "  5) 禁用 Sendmail"
         echo "  6) 减少 swap 换出（disable_swapspace_pageouts）"
-        echo "  7) 查看现状"
+        echo "  7) 关崩溃转储（dumpdev=NO）"
+        echo "  8) 开 NTP 时间同步"
+        echo "  9) 时区设为 Asia/Shanghai"
+        echo "  10) 关 moused/mixer（桌面残留）"
+        echo "  11) 查看现状"
         echo "  0) 返回"
         ask "输入选项" "1"
         case "$REPLY" in
-            1) tune_tty; tune_pkg_autoclean; tune_tmpfs_pkg; tune_sendmail; tune_defer_swap; tune_status ;;
+            1) tune_tty; tune_pkg_autoclean; tune_tmpfs_pkg; tune_sendmail; tune_defer_swap; tune_dumpdev; tune_ntpd; tune_timezone; tune_desktop_residue; tune_status ;;
             2) tune_tty ;;
             3) tune_pkg_autoclean ;;
             4) tune_tmpfs_pkg ;;
             5) tune_sendmail ;;
             6) tune_defer_swap ;;
-            7) tune_status ;;
+            7) tune_dumpdev ;;
+            8) tune_ntpd ;;
+            9) tune_timezone ;;
+            10) tune_desktop_residue ;;
+            11) tune_status ;;
             0) return 0 ;;
             *) warn "无效选项" ;;
         esac
