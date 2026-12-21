@@ -5,6 +5,8 @@
 #   2 开启 root 密码登录，保留普通用户登录（新装系统 root SSH 登不进时用）
 #   3 开启 root 密码登录，关闭普通用户登录（仅 root 可登录）
 #   4 安装 tmux + Neovim 并写入配置（与 Linux 版同一份配置）
+#   5 swap 虚拟内存：自检推荐 + 添加/改大小/删除
+#   6 系统优化：关多余 TTY/pkg 清理/tmpfs 缓存/禁 Sendmail/减少 swap 换出
 # 用法：sh freebsd_user_ssh_harden.sh
 #   root 运行可给任意用户配置；普通用户运行需 sudo（FreeBSD 默认无 sudo，
 #   没有就先用 root 或面板 VNC 登录运行本脚本）。
@@ -316,12 +318,250 @@ LUAEOF
     say "tmux/Neovim 完成：tmux 前缀 Ctrl+a；nvim ;t 文件树、;f/F3 格式化、;w 保存、;q 退出"
 }
 
+# ---------- swap 虚拟内存：自检推荐 + 增删改查 ----------
+# FreeBSD 机制：/usr/swap0 文件 + rc.conf swapfile=（开机 mdconfig 挂载）
+SWAP_FILE="/usr/swap0"
+
+swap_mem_mb() { echo $(( $(sysctl -n hw.physmem 2>/dev/null || echo 0) / 1048576 )); }
+swap_disk_avail_mb() { df -m / | awk 'NR==2{print $4}'; }
+swap_recommend_mb() {
+    if [ "$1" -le 1024 ]; then echo 2048
+    elif [ "$1" -le 2048 ]; then echo 2048
+    elif [ "$1" -le 4096 ]; then echo 4096
+    else echo 4096; fi
+}
+swap_managed_mb() {
+    [ -f "$SWAP_FILE" ] || { echo 0; return; }
+    _bytes="$($SUDO stat -f %z "$SWAP_FILE" 2>/dev/null || echo 0)"
+    echo $((_bytes / 1048576))
+}
+swap_status() {
+    _mem="$(swap_mem_mb)"; _avail="$(swap_disk_avail_mb)"
+    _rec="$(swap_recommend_mb "$_mem")"; _managed="$(swap_managed_mb)"
+    say "物理内存：${_mem}MB；磁盘可用：${_avail}MB"
+    say "现有 swap："
+    swapinfo -h 2>/dev/null | tail -n +2 | while read -r _dev _size _used _av _cap; do
+        say "  - $_dev（$_size）"
+    done
+    swapinfo -h 2>/dev/null | tail -n +2 | grep -q . || say "  无"
+    [ "$_managed" -gt 0 ] && say "本脚本管理的 $SWAP_FILE：${_managed}MB"
+    say "推荐大小：${_rec}MB（口径：≤1G 内存给 2G，2G 给 2G，4G 给 4G，≥8G 封顶 4G；不含休眠用途）"
+    if [ "$_avail" -lt $((_rec + 1024)) ]; then
+        warn "磁盘可用空间不足以放推荐大小并留 1G 余量，请选更小的档或先清理磁盘"
+    fi
+}
+swap_stop_managed() {
+    # 停用本脚本 swapfile 对应的 md 设备
+    for _dev in $(swapinfo 2>/dev/null | awk 'NR>1{print $1}'); do
+        case "$_dev" in /dev/md*)
+            _unit="$(echo "$_dev" | sed 's|/dev/md||')"
+            _backing="$($SUDO mdconfig -l -u "$_unit" 2>/dev/null)"
+            case "$_backing" in *"$SWAP_FILE"*)
+                $SUDO swapoff "$_dev" || return 1
+                $SUDO mdconfig -d -u "$_unit" || return 1
+                ;;
+            esac
+            ;;
+        esac
+    done
+    return 0
+}
+swap_create() {
+    _size_mb="$1"; _avail="$(swap_disk_avail_mb)"
+    if [ "$_avail" -lt $((_size_mb + 1024)) ]; then
+        err "磁盘可用 ${_avail}MB，不够放 ${_size_mb}MB swap 并留 1G 余量，已拦截，未做修改"
+        return 1
+    fi
+    swap_stop_managed || { err "停用现有 swapfile 失败（内存太紧），未做修改"; return 1; }
+    $SUDO rm -f "$SWAP_FILE"
+    $SUDO dd if=/dev/zero of="$SWAP_FILE" bs=1m count="$_size_mb" status=none \
+        || { err "创建 swap 文件失败"; return 1; }
+    $SUDO chmod 600 "$SWAP_FILE"
+    $SUDO sysrc swapfile="$SWAP_FILE" >/dev/null || { err "写 rc.conf swapfile 失败"; return 1; }
+    _unit="$($SUDO mdconfig -a -t vnode -f "$SWAP_FILE")" \
+        || { err "mdconfig 挂载失败"; return 1; }
+    $SUDO swapon "/dev/$_unit" || { err "swapon 失败"; $SUDO mdconfig -d -u "$_unit"; return 1; }
+    if swapinfo 2>/dev/null | grep -q "/dev/$_unit"; then
+        say "swap 已启用：$SWAP_FILE ${_size_mb}MB（/dev/$_unit），重启自动挂载"
+        swap_status
+    else
+        err "swapon 后 swapinfo 未看到 /dev/$_unit，请检查"
+        return 1
+    fi
+}
+swap_add() {
+    _mem="$(swap_mem_mb)"; _rec="$(swap_recommend_mb "$_mem")"
+    _managed="$(swap_managed_mb)"
+    swap_status
+    if [ "$_managed" -gt 0 ]; then
+        say "已有本脚本管理的 swap（${_managed}MB），继续将按新大小重建（改大小）。"
+    elif swapinfo 2>/dev/null | tail -n +2 | grep -q .; then
+        warn "已有系统 swap（分区等），再加文件 swap 会叠加；不需要就选 0 跳过。"
+    fi
+    echo "选择 swap 大小："
+    echo "  1) 推荐 ${_rec}MB"
+    echo "  2) 1G"
+    echo "  3) 2G"
+    echo "  4) 4G"
+    echo "  5) 8G"
+    echo "  6) 自定义（输入 MB 数）"
+    echo "  0) 跳过/取消"
+    ask "输入选项" "1"
+    case "$REPLY" in
+        1) _size_mb="$_rec" ;;
+        2) _size_mb=1024 ;;
+        3) _size_mb=2048 ;;
+        4) _size_mb=4096 ;;
+        5) _size_mb=8192 ;;
+        6)
+            ask "输入大小（MB，如 1536）"
+            case "$REPLY" in ''|*[!0-9]*) err "大小必须是数字（MB）"; return 1 ;; esac
+            _size_mb="$REPLY" ;;
+        0) say "已跳过，未做修改。"; return 0 ;;
+        *) warn "无效选项"; return 1 ;;
+    esac
+    if [ "$_size_mb" -lt 128 ]; then err "swap 太小没意义（至少 128MB）"; return 1; fi
+    swap_create "$_size_mb"
+}
+swap_delete() {
+    _managed="$(swap_managed_mb)"
+    if [ "$_managed" -eq 0 ]; then
+        say "没有本脚本管理的 $SWAP_FILE，无可删除（系统 swap 分区不在本脚本管理范围）。"
+        return 0
+    fi
+    confirm "删除 $SWAP_FILE（${_managed}MB）并移除 rc.conf 记录？" || { say "已取消。"; return 0; }
+    swap_stop_managed || { err "停用 swapfile 失败（内存太紧），未删除"; return 1; }
+    $SUDO sysrc -x swapfile >/dev/null 2>&1 || true
+    $SUDO rm -f "$SWAP_FILE"
+    say "已删除 $SWAP_FILE 及 rc.conf 记录。"
+    swap_status
+}
+setup_swap() {
+    while true; do
+        echo ""
+        echo "swap 虚拟内存："
+        echo "  1) 添加 / 改大小（自检内存磁盘，给推荐档）"
+        echo "  2) 查看现状"
+        echo "  3) 删除本脚本的 swap"
+        echo "  0) 返回"
+        ask "输入选项" "1"
+        case "$REPLY" in
+            1) swap_add ;;
+            2) swap_status ;;
+            3) swap_delete ;;
+            0) return 0 ;;
+            *) warn "无效选项" ;;
+        esac
+    done
+}
+
+# ---------- 系统优化（源自《FreeBSD 15 最小化系统调优》提炼） ----------
+tune_status() {
+    say "优化现状："
+    _tty_on="$(grep -cE '^ttyv[1-7].*[[:space:]]on[[:space:]]' /etc/ttys 2>/dev/null || echo 0)"
+    say "  多余 TTY（ttyv1-7 开启数）：$_tty_on（0 为已优化，ttyv0 救援保留）"
+    if grep -q '^AUTOCLEAN: true' /usr/local/etc/pkg.conf 2>/dev/null; then
+        say "  pkg AUTOCLEAN：已开"
+    else
+        say "  pkg AUTOCLEAN：未开"
+    fi
+    if mount | grep -q 'on /var/cache/pkg (tmpfs'; then
+        say "  /var/cache/pkg tmpfs：已挂载"
+    else
+        say "  /var/cache/pkg tmpfs：未挂载"
+    fi
+    _sm="$(sysrc -n sendmail_enable 2>/dev/null || echo 未设置)"
+    say "  Sendmail：sendmail_enable=$_sm（NONE 为已禁用）"
+    _defer="$(sysctl -n vm.disable_swapspace_pageouts 2>/dev/null || echo ?)"
+    say "  vm.disable_swapspace_pageouts：$_defer（1 为减少 swap 换出）"
+}
+tune_tty() {
+    if ! grep -qE '^ttyv[1-7].*[[:space:]]on[[:space:]]' /etc/ttys; then
+        say "多余 TTY 已关闭，无需重复。"; return 0
+    fi
+    $SUDO cp -a /etc/ttys "/etc/ttys.bak.$(date +%Y%m%d%H%M%S)" || return 1
+    $SUDO sed -i '' '/^ttyv[1-7]/s/[[:space:]]on[[:space:]]/ off /' /etc/ttys
+    $SUDO kill -HUP 1
+    say "已关闭 ttyv1-7，保留 ttyv0 救援控制台（SSH 不受影响）。"
+}
+tune_pkg_autoclean() {
+    if grep -q '^AUTOCLEAN: true' /usr/local/etc/pkg.conf 2>/dev/null; then
+        say "pkg AUTOCLEAN 已开。"; return 0
+    fi
+    $SUDO mkdir -p /usr/local/etc
+    $SUDO touch /usr/local/etc/pkg.conf
+    echo "AUTOCLEAN: true" | $SUDO tee -a /usr/local/etc/pkg.conf >/dev/null
+    say "已开 pkg AUTOCLEAN（装/升级后自动清理旧缓存包）。"
+}
+tune_tmpfs_pkg() {
+    if mount | grep -q 'on /var/cache/pkg (tmpfs'; then
+        say "/var/cache/pkg 已是 tmpfs。"; return 0
+    fi
+    $SUDO sysrc tmpfs_enable="YES" >/dev/null
+    if ! grep -q '/var/cache/pkg' /etc/fstab; then
+        $SUDO cp -a /etc/fstab "/etc/fstab.bak.$(date +%Y%m%d%H%M%S)"
+        echo 'tmpfs /var/cache/pkg tmpfs rw,mode=1777,size=200M 0 0' | $SUDO tee -a /etc/fstab >/dev/null
+    fi
+    $SUDO mkdir -p /var/cache/pkg
+    $SUDO mount /var/cache/pkg || { err "tmpfs 挂载失败，fstab 已写入，重启后会再试"; return 1; }
+    say "已挂载 tmpfs 到 /var/cache/pkg（上限 200M，重启自动挂，内容重启消失对缓存无碍）。"
+    df -h /var/cache/pkg | tail -1
+}
+tune_sendmail() {
+    if [ "$(sysrc -n sendmail_enable 2>/dev/null)" = "NONE" ]; then
+        say "Sendmail 已禁用。"; return 0
+    fi
+    $SUDO sysrc sendmail_enable="NONE" >/dev/null
+    $SUDO sysrc sendmail_submit_enable="NO" >/dev/null
+    $SUDO sysrc sendmail_outbound_enable="NO" >/dev/null
+    $SUDO sysrc sendmail_msp_queue_enable="NO" >/dev/null
+    $SUDO service sendmail stop >/dev/null 2>&1 || true
+    say "已禁用 Sendmail（不需要本地邮件服务时）。"
+}
+tune_defer_swap() {
+    if [ "$(sysctl -n vm.disable_swapspace_pageouts 2>/dev/null)" = "1" ]; then
+        say "vm.disable_swapspace_pageouts 已为 1。"; return 0
+    fi
+    $SUDO sysctl vm.disable_swapspace_pageouts=1 >/dev/null
+    grep -q '^vm.disable_swapspace_pageouts' /etc/sysctl.conf 2>/dev/null \
+        || echo "vm.disable_swapspace_pageouts=1" | $SUDO tee -a /etc/sysctl.conf >/dev/null
+    say "已设 vm.disable_swapspace_pageouts=1（低负载时减少 swap 换出；高负载不确定可不设）。"
+}
+setup_tuning() {
+    while true; do
+        echo ""
+        echo "系统优化（最小化调优提炼，cron/syslogd 按文章建议保留不关）："
+        echo "  1) 一键全部推荐（下面 2-6）"
+        echo "  2) 关闭多余 TTY（保留 ttyv0 救援）"
+        echo "  3) pkg 自动清理缓存（AUTOCLEAN）"
+        echo "  4) tmpfs 加速 /var/cache/pkg（200M）"
+        echo "  5) 禁用 Sendmail"
+        echo "  6) 减少 swap 换出（disable_swapspace_pageouts）"
+        echo "  7) 查看现状"
+        echo "  0) 返回"
+        ask "输入选项" "1"
+        case "$REPLY" in
+            1) tune_tty; tune_pkg_autoclean; tune_tmpfs_pkg; tune_sendmail; tune_defer_swap; tune_status ;;
+            2) tune_tty ;;
+            3) tune_pkg_autoclean ;;
+            4) tune_tmpfs_pkg ;;
+            5) tune_sendmail ;;
+            6) tune_defer_swap ;;
+            7) tune_status ;;
+            0) return 0 ;;
+            *) warn "无效选项" ;;
+        esac
+    done
+}
+
 # ---------- 模式选择 ----------
 say "=== FreeBSD SSH 管理 ==="
 echo "1. 公钥加固：导入 GitHub 公钥 + 改端口 + 关密码（选登录用户）"
 echo "2. 开启 root 密码登录，保留普通用户登录"
 echo "3. 开启 root 密码登录，关闭普通用户登录（仅 root）"
 echo "4. 安装 tmux + Neovim 并写入配置"
+echo "5. swap 虚拟内存：自检推荐 + 添加/改大小/删除"
+echo "6. 系统优化：关多余 TTY/pkg 清理/tmpfs 缓存/禁 Sendmail/减少 swap 换出"
 echo "0. 退出"
 ask "请选择" "1"
 case "$REPLY" in
@@ -353,6 +593,8 @@ EOF
         exit $?
         ;;
     4) setup_tmux_nvim; exit $? ;;
+    5) setup_swap; exit $? ;;
+    6) setup_tuning; exit $? ;;
     0) exit 0 ;;
     *) err "无效选项"; exit 1 ;;
 esac
