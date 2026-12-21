@@ -463,7 +463,7 @@ setup_swap() {
 # ---------- 系统优化（源自《FreeBSD 15 最小化系统调优》提炼） ----------
 tune_status() {
     say "优化现状："
-    _tty_on="$(grep -cE '^ttyv[1-7].*[[:space:]]on[[:space:]]' /etc/ttys 2>/dev/null || echo 0)"
+    _tty_on="$(grep -cE '^ttyv[1-7].*[[:space:]](on|onifexists)[[:space:]]' /etc/ttys 2>/dev/null || echo 0)"
     say "  多余 TTY（ttyv1-7 开启数）：$_tty_on（0 为已优化，ttyv0 救援保留）"
     if grep -q '^AUTOCLEAN: true' /usr/local/etc/pkg.conf 2>/dev/null; then
         say "  pkg AUTOCLEAN：已开"
@@ -485,13 +485,30 @@ tune_status() {
     say "  moused/mixer：$(sysrc -n moused_enable 2>/dev/null || echo 未设置)/$(sysrc -n mixer_enable 2>/dev/null || echo 未设置)（NO 或未设置为已关）"
 }
 tune_tty() {
-    if ! grep -qE '^ttyv[1-7].*[[:space:]]on[[:space:]]' /etc/ttys; then
+    if ! grep -qE '^ttyv[1-7].*[[:space:]](on|onifexists)[[:space:]]' /etc/ttys; then
         say "多余 TTY 已关闭，无需重复。"; return 0
     fi
     $SUDO cp -a /etc/ttys "/etc/ttys.bak.$(date +%Y%m%d%H%M%S)" || return 1
-    $SUDO sed -i '' '/^ttyv[1-7]/s/[[:space:]]on[[:space:]]/ off /' /etc/ttys
+    $SUDO sed -i '' '/^ttyv[1-7]/s/[[:space:]]onifexists[[:space:]]/ off /; /^ttyv[1-7]/s/[[:space:]]on[[:space:]]/ off /' /etc/ttys
+    if grep -qE '^ttyv[1-7].*[[:space:]](on|onifexists)[[:space:]]' /etc/ttys; then
+        err "/etc/ttys 修改后回读仍有 ttyv1-7 开启，未生效，请手动检查。"
+        return 1
+    fi
     $SUDO kill -HUP 1
-    say "已关闭 ttyv1-7，保留 ttyv0 救援控制台（SSH 不受影响）。"
+    sleep 1
+    # init 重读后现存多余 getty 不一定自己退，逐个杀掉（ttyv0 保留）
+    for _n in 1 2 3 4 5 6 7; do
+        _pid="$(pgrep -f "getty Pc ttyv$_n" 2>/dev/null)"
+        [ -n "$_pid" ] && $SUDO kill $_pid 2>/dev/null
+    done
+    sleep 1
+    _left="$(pgrep -f 'getty Pc ttyv[1-7]' 2>/dev/null | wc -l | tr -d ' ')"
+    if [ "$_left" = "0" ]; then
+        say "已关闭 ttyv1-7 并即时生效，保留 ttyv0 救援控制台（SSH 不受影响）。"
+    else
+        warn "配置已关，但还有 $_left 个多余 getty 进程没退，重启后彻底生效。"
+        return 1
+    fi
 }
 tune_pkg_autoclean() {
     if grep -q '^AUTOCLEAN: true' /usr/local/etc/pkg.conf 2>/dev/null; then
