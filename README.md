@@ -27,7 +27,7 @@ curl -fsSL https://raw.githubusercontent.com/hanigege/scripts/main/linux_user_ss
 
 文件：[`freebsd_user_ssh_harden.sh`](./freebsd_user_ssh_harden.sh)
 
-适用于 FreeBSD 的 SSH 管理，交互菜单三模式：1 公钥加固（选登录用户，普通用户禁 root / root 仅公钥，导入 GitHub 公钥、改端口默认 `10521`、关密码）；2 开启 root 密码登录并保留普通用户登录（新装系统 root SSH 登不进时用）；3 开启 root 密码登录并关闭普通用户登录；4 安装 tmux + Neovim 并写入配置（与 Linux 版同一份）；5 swap 虚拟内存（自检内存/磁盘/现有 swap 给推荐档，口径同 Linux 版，/usr/swap0 + rc.conf swapfile 持久化，添加/改大小/查看/删除闭环）；6 系统优化（关多余 TTY 保留 ttyv0、pkg AUTOCLEAN、tmpfs 加速 /var/cache/pkg、禁用 Sendmail、减少 swap 换出、关崩溃转储、开 NTP、设上海时区、关 moused/mixer，可一键全部或单项，带现状查看）。用系统自带 `fetch` 下载；root 运行可给任意用户配置，普通用户运行需 `sudo`（FreeBSD 默认无 sudo，没有就用 root 或面板 VNC 登录运行）。
+适用于 FreeBSD 的 SSH 管理，交互菜单三模式：1 公钥加固（选登录用户，普通用户禁 root / root 仅公钥，导入 GitHub 公钥、改端口默认 `10521`、关密码）；2 开启 root 密码登录并保留普通用户登录（新装系统 root SSH 登不进时用）；3 开启 root 密码登录并关闭普通用户登录；4 安装 tmux + Neovim 并写入配置（与 Linux 版同一份）；5 swap 虚拟内存（自检内存/磁盘/现有 swap 给推荐档，口径同 Linux 版，/usr/swap0 + fstab md99 late 持久化，添加/改大小/查看/删除闭环）；6 系统优化（关多余 TTY 保留 ttyv0、pkg AUTOCLEAN、tmpfs 加速 /var/cache/pkg、禁用 Sendmail、减少 swap 换出、关崩溃转储、开 NTP、设上海时区、关 moused/mixer，可一键全部或单项，带现状查看）。用系统自带 `fetch` 下载；root 运行可给任意用户配置，普通用户运行需 `sudo`（FreeBSD 默认无 sudo，没有就用 root 或面板 VNC 登录运行）。
 
 ```sh
 fetch -o /tmp/freebsd_user_ssh_harden.sh https://raw.githubusercontent.com/hanigege/scripts/main/freebsd_user_ssh_harden.sh && sh /tmp/freebsd_user_ssh_harden.sh

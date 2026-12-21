@@ -319,7 +319,7 @@ LUAEOF
 }
 
 # ---------- swap 虚拟内存：自检推荐 + 增删改查 ----------
-# FreeBSD 机制：/usr/swap0 文件 + rc.conf swapfile=（开机 mdconfig 挂载）
+# FreeBSD 机制：/usr/swap0 文件 + /etc/fstab md99 late 记录（开机 swapon -aL 挂载；rc.conf swapfile 法在 15 已取消）
 SWAP_FILE="/usr/swap0"
 
 swap_mem_mb() { echo $(( $(sysctl -n hw.physmem 2>/dev/null || echo 0) / 1048576 )); }
@@ -377,26 +377,23 @@ swap_create() {
     $SUDO dd if=/dev/zero of="$SWAP_FILE" bs=1m count="$_size_mb" status=none \
         || { err "创建 swap 文件失败"; return 1; }
     $SUDO chmod 600 "$SWAP_FILE"
-    $SUDO sysrc swapfile="$SWAP_FILE" >/dev/null || { err "写 rc.conf swapfile 失败"; return 1; }
-    _unit="$($SUDO mdconfig -a -t vnode -f "$SWAP_FILE")" \
-        || { err "mdconfig 挂载失败"; return 1; }
-    $SUDO swapon "/dev/$_unit" || { err "swapon 失败"; $SUDO mdconfig -d -u "$_unit"; return 1; }
-    if swapinfo 2>/dev/null | grep -q "/dev/$_unit"; then
-        say "swap 已启用：$SWAP_FILE ${_size_mb}MB（/dev/$_unit），重启自动挂载"
+    $SUDO sysrc -x swapfile >/dev/null 2>&1 || true
+    if ! grep -q "file=$SWAP_FILE" /etc/fstab 2>/dev/null; then
+        $SUDO cp -a /etc/fstab "/etc/fstab.bak.$(date +%Y%m%d%H%M%S)"
+        echo "md99 none swap sw,file=$SWAP_FILE,late 0 0" | $SUDO tee -a /etc/fstab >/dev/null
+    fi
+    $SUDO swapon -aL >/dev/null 2>&1 || true
+    if swapinfo 2>/dev/null | grep -q "/dev/md99"; then
+        say "swap 已启用：$SWAP_FILE ${_size_mb}MB（/dev/md99），重启自动挂载"
         swap_status
     else
-        err "swapon 后 swapinfo 未看到 /dev/$_unit，请检查"
+        err "swapon 后 swapinfo 未看到 /dev/md99，请检查 /etc/fstab 记录"
         return 1
     fi
 }
 swap_add() {
     _mem="$(swap_mem_mb)"; _rec="$(swap_recommend_mb "$_mem")"
     _managed="$(swap_managed_mb)"
-    if grep -q "file=$SWAP_FILE" /etc/fstab 2>/dev/null; then
-        err "检测到 /etc/fstab 里已有旧式 swapfile 记录（md99 那种写法），与本脚本 rc.conf 法会双挂同一文件。"
-        err "先手动删掉 fstab 里那行 swap 记录（或保留旧法不用本菜单），再回来添加。未做修改。"
-        return 1
-    fi
     swap_status
     if [ "$_managed" -gt 0 ]; then
         say "已有本脚本管理的 swap（${_managed}MB），继续将按新大小重建（改大小）。"
@@ -434,11 +431,13 @@ swap_delete() {
         say "没有本脚本管理的 $SWAP_FILE，无可删除（系统 swap 分区不在本脚本管理范围）。"
         return 0
     fi
-    confirm "删除 $SWAP_FILE（${_managed}MB）并移除 rc.conf 记录？" || { say "已取消。"; return 0; }
+    confirm "删除 $SWAP_FILE（${_managed}MB）并移除 fstab 记录？" || { say "已取消。"; return 0; }
     swap_stop_managed || { err "停用 swapfile 失败（内存太紧），未删除"; return 1; }
     $SUDO sysrc -x swapfile >/dev/null 2>&1 || true
+    $SUDO cp -a /etc/fstab "/etc/fstab.bak.$(date +%Y%m%d%H%M%S)"
+    $SUDO sed -i '' "\|file=$SWAP_FILE|d" /etc/fstab
     $SUDO rm -f "$SWAP_FILE"
-    say "已删除 $SWAP_FILE 及 rc.conf 记录。"
+    say "已删除 $SWAP_FILE 及 fstab 记录。"
     swap_status
 }
 setup_swap() {
