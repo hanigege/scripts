@@ -936,6 +936,162 @@ print_reboot_notice() {
     fi
 }
 
+# ---------- 系统优化（节省资源，对标 FreeBSD 版菜单 6） ----------
+tune_is_systemd() { [ -d /run/systemd/system ]; }
+tune_getty() {
+    if ! tune_is_systemd; then say "非 systemd 系统（Alpine），无 getty@ 服务，跳过。"; return 0; fi
+    ensure_privilege || return 1
+    local n masked=0
+    for n in 2 3 4 5 6; do
+        if systemctl is-enabled "getty@tty$n.service" >/dev/null 2>&1 || systemctl is-active "getty@tty$n.service" >/dev/null 2>&1; then
+            $SUDO systemctl mask "getty@tty$n.service" >/dev/null 2>&1
+            $SUDO systemctl stop "getty@tty$n.service" >/dev/null 2>&1 || true
+            masked=$((masked+1))
+        fi
+    done
+    local left
+    left="$(systemctl list-units 'getty@tty*.service' --state=running --no-legend 2>/dev/null | grep -vc 'tty1' || true)"
+    if [ "$left" = "0" ]; then
+        say "已关闭多余 TTY（tty2-6），保留 tty1 控制台救援（SSH 不受影响）。"
+    else
+        warn "还有 $left 个多余 getty 在跑。"
+        mark_reboot "关多余 TTY（现存 getty 未退）"
+        return 1
+    fi
+}
+tune_journald() {
+    if ! tune_is_systemd; then say "非 systemd 系统，无 journald，跳过。"; return 0; fi
+    ensure_privilege || return 1
+    $SUDO mkdir -p /etc/systemd/journald.conf.d
+    printf '[Journal]\nSystemMaxUse=100M\n' | $SUDO tee /etc/systemd/journald.conf.d/99-server-setup.conf >/dev/null
+    $SUDO systemctl restart systemd-journald >/dev/null 2>&1 || true
+    $SUDO journalctl --vacuum-size=100M >/dev/null 2>&1 || true
+    if grep -q 'SystemMaxUse=100M' /etc/systemd/journald.conf.d/99-server-setup.conf; then
+        say "已限制 journald 日志上限 100M 并清理超额旧日志。"
+    else
+        err "journald 配置写入后回读失败。"; return 1
+    fi
+}
+tune_disable_services() {
+    ensure_privilege || return 1
+    local svc done_any=0
+    if tune_is_systemd; then
+        for svc in snapd.service snapd.socket ModemManager.service bluetooth.service cups.service apport.service whoopsie.service kdump-tools.service; do
+            if systemctl list-unit-files "$svc" --no-legend 2>/dev/null | grep -q "$svc"; then
+                if systemctl is-enabled "$svc" >/dev/null 2>&1 || systemctl is-active "$svc" >/dev/null 2>&1; then
+                    $SUDO systemctl disable --now "$svc" >/dev/null 2>&1
+                    if systemctl is-active "$svc" >/dev/null 2>&1; then
+                        warn "$svc 停用后仍在运行。"
+                    else
+                        say "已停用无用服务 $svc。"
+                        done_any=1
+                    fi
+                fi
+            fi
+        done
+    else
+        for svc in bluetooth cups; do
+            if $SUDO rc-service "$svc" status >/dev/null 2>&1; then
+                $SUDO rc-service "$svc" stop >/dev/null 2>&1 || true
+                $SUDO rc-update del "$svc" default >/dev/null 2>&1 || true
+                say "已停用无用服务 $svc。"
+                done_any=1
+            fi
+        done
+    fi
+    [ "$done_any" = "0" ] && say "没有发现可关的无用服务（snapd/ModemManager/蓝牙/打印/崩溃上报等均未装或未启用）。"
+    return 0
+}
+tune_apt_cache() {
+    ensure_privilege || return 1
+    if command -v apt-get >/dev/null 2>&1; then
+        printf 'APT::Periodic::AutocleanInterval "7";\n' | $SUDO tee /etc/apt/apt.conf.d/99-server-setup-autoclean >/dev/null
+        $SUDO apt-get autoclean >/dev/null 2>&1 || true
+        if grep -q AutocleanInterval /etc/apt/apt.conf.d/99-server-setup-autoclean; then
+            say "已开 apt 缓存每周自动清理，并清了一次旧缓存。"
+        else
+            err "apt 自动清理配置回读失败。"; return 1
+        fi
+    elif command -v apk >/dev/null 2>&1; then
+        $SUDO rm -rf /var/cache/apk/* 2>/dev/null || true
+        say "已清理 apk 缓存（Alpine 无自动清理配置，定期手动 apk cache clean）。"
+    else
+        say "未识别包管理器，跳过缓存清理。"
+    fi
+}
+tune_ntp() {
+    ensure_privilege || return 1
+    if tune_is_systemd; then
+        if systemctl list-unit-files systemd-timesyncd.service --no-legend 2>/dev/null | grep -q timesyncd; then
+            $SUDO systemctl enable --now systemd-timesyncd >/dev/null 2>&1
+            if systemctl is-active systemd-timesyncd >/dev/null 2>&1; then
+                say "NTP 时间同步已开（systemd-timesyncd）。"
+            else
+                warn "systemd-timesyncd 启动失败，检查日志。"
+                mark_reboot "NTP 时间同步（本次未启动成功）"
+                return 1
+            fi
+        elif command -v chronyd >/dev/null 2>&1; then
+            $SUDO systemctl enable --now chrony >/dev/null 2>&1 || $SUDO systemctl enable --now chronyd >/dev/null 2>&1
+            say "NTP 时间同步已开（chrony）。"
+        else
+            warn "没有找到 NTP 服务（timesyncd/chrony 都没有），请安装 chrony。"
+            return 1
+        fi
+    else
+        if $SUDO rc-service ntpd status >/dev/null 2>&1; then
+            say "NTP 时间同步已开（ntpd）。"
+        elif [ -x /etc/init.d/ntpd ]; then
+            $SUDO rc-update add ntpd default >/dev/null 2>&1 || true
+            $SUDO rc-service ntpd start >/dev/null 2>&1 || true
+            say "已开 NTP 时间同步（ntpd）。"
+        else
+            warn "没有 ntpd 服务，请 apk add chrony 后再开。"
+            return 1
+        fi
+    fi
+}
+tune_status() {
+    say "系统优化现状："
+    free -m 2>/dev/null | sed -n '2p' | awk '{printf "  内存：已用 %sMB / 共 %sMB\n", $3, $2}'
+    if tune_is_systemd; then
+        echo "  多余 getty 运行数：$(systemctl list-units 'getty@tty*.service' --state=running --no-legend 2>/dev/null | grep -vc 'tty1' || echo 0)（0 为已优化）"
+        echo "  journald 上限：$(grep -h SystemMaxUse /etc/systemd/journald.conf.d/99-server-setup.conf 2>/dev/null || echo 未限制)；当前占用 $(journalctl --disk-usage 2>/dev/null | grep -oE '[0-9.]+[KMG]' | head -1)"
+        echo "  NTP：$(systemctl is-active systemd-timesyncd 2>/dev/null || systemctl is-active chrony 2>/dev/null || echo 未开)"
+    fi
+    echo "  时区：$(timedatectl 2>/dev/null | awk -F': ' '/Time zone/{print $2}' || readlink /etc/localtime)"
+    echo "  swappiness：$(cat /proc/sys/vm/swappiness 2>/dev/null)"
+}
+setup_tune() {
+    while true; do
+        cat <<'MENU'
+
+系统优化（节省资源）：
+  1) 一键全部推荐（下面 2-6）
+  2) 关闭多余 TTY（保留 tty1 救援）
+  3) 限制 journald 日志大小（上限 100M）
+  4) 关无用服务（snapd/ModemManager/蓝牙/打印/崩溃上报，有才关）
+  5) 包缓存自动清理
+  6) 开 NTP 时间同步
+  7) 查看现状
+  0) 返回
+MENU
+        read -r -p "输入选项 [1]: " sub || return 0
+        sub="${sub:-1}"
+        case "$sub" in
+            1) tune_getty; tune_journald; tune_disable_services; tune_apt_cache; tune_ntp; tune_status ;;
+            2) tune_getty ;;
+            3) tune_journald ;;
+            4) tune_disable_services ;;
+            5) tune_apt_cache ;;
+            6) tune_ntp ;;
+            7) tune_status ;;
+            0) print_reboot_notice; REBOOT_NEEDED=""; return 0 ;;
+            *) warn "无效选项" ;;
+        esac
+    done
+}
+
 # ---------- 菜单 ----------
 detect_os
 say "新机器初始化（系统: $OS_ID，目标用户: $TARGET_USER）"
@@ -950,6 +1106,7 @@ while true; do
   5) 中文语言环境（zh_CN.UTF-8，防中文文件名乱码）
   6) 系统基础：上海时区 + 释放 53 端口（关 resolved stub 监听）
   7) swap 虚拟内存：自检推荐 + 添加/改大小/删除
+  8) 系统优化：关多余 TTY/限日志/关无用服务/清缓存/NTP
   0) 退出
 MENU
     read -r -p "输入选项: " choice || break
@@ -961,6 +1118,7 @@ MENU
         5) setup_locale ;;
         6) setup_system ;;
         7) setup_swap ;;
+        8) setup_tune ;;
         0) break ;;
         *) warn "无效选项" ;;
     esac
