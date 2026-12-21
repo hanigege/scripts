@@ -461,6 +461,14 @@ setup_swap() {
 }
 
 # ---------- 系统优化（源自《FreeBSD 15 最小化系统调优》提炼） ----------
+REBOOT_NEEDED=""
+mark_reboot() { REBOOT_NEEDED="$REBOOT_NEEDED
+  - $1"; }
+print_reboot_notice() {
+    if [ -n "$REBOOT_NEEDED" ]; then
+        warn "以下改动需要重启机器才能完全生效（脚本不会自动重启，方便时手动 reboot）：$REBOOT_NEEDED"
+    fi
+}
 tune_status() {
     say "优化现状："
     _tty_on="$(grep -cE '^ttyv[1-7].*[[:space:]](on|onifexists)[[:space:]]' /etc/ttys 2>/dev/null || echo 0)"
@@ -506,7 +514,8 @@ tune_tty() {
     if [ "$_left" = "0" ]; then
         say "已关闭 ttyv1-7 并即时生效，保留 ttyv0 救援控制台（SSH 不受影响）。"
     else
-        warn "配置已关，但还有 $_left 个多余 getty 进程没退，重启后彻底生效。"
+        warn "配置已关，但还有 $_left 个多余 getty 进程没退。"
+        mark_reboot "关多余 TTY（现存 getty 未退）"
         return 1
     fi
 }
@@ -536,7 +545,7 @@ tune_tmpfs_pkg() {
     $SUDO mkdir -p /var/cache/pkg
     if ! $SUDO mount /var/cache/pkg 2>/dev/null; then
         $SUDO kldload tmpfs 2>/dev/null || true
-        $SUDO mount /var/cache/pkg || { err "tmpfs 挂载失败，fstab 已写入，重启后会再试"; return 1; }
+        $SUDO mount /var/cache/pkg || { err "tmpfs 挂载失败，fstab 已写入。"; mark_reboot "tmpfs 挂载 /var/cache/pkg"; return 1; }
     fi
     say "已挂载 tmpfs 到 /var/cache/pkg（上限 200M，重启自动挂，内容重启消失对缓存无碍）。"
     df -h /var/cache/pkg | tail -1
@@ -567,7 +576,8 @@ tune_dumpdev() {
     fi
     $SUDO sysrc dumpdev="NO" >/dev/null
     if [ "$(sysrc -n dumpdev 2>/dev/null)" = "NO" ]; then
-        say "已关崩溃转储（dumpdev=NO，重启生效，小磁盘不被 core dump 占满）。"
+        say "已关崩溃转储（dumpdev=NO，小磁盘不被 core dump 占满）。"
+        mark_reboot "关崩溃转储 dumpdev=NO"
     else
         err "dumpdev 写入后回读不是 NO，检查 /etc/rc.conf。"
         return 1
@@ -587,7 +597,8 @@ tune_ntpd() {
     if service ntpd status >/dev/null 2>&1; then
         say "已开 NTP 时间同步（时间不准会影响证书、日志和封禁判断）。"
     else
-        warn "ntpd_enable 已写 YES，但 ntpd 没跑起来，看 /var/log/messages 排查；重启后会再试。"
+        warn "ntpd_enable 已写 YES，但 ntpd 没跑起来，看 /var/log/messages 排查。"
+        mark_reboot "NTP 时间同步（本次未启动成功）"
         return 1
     fi
 }
@@ -648,7 +659,7 @@ setup_tuning() {
             9) tune_timezone ;;
             10) tune_desktop_residue ;;
             11) tune_status ;;
-            0) return 0 ;;
+            0) print_reboot_notice; return 0 ;;
             *) warn "无效选项" ;;
         esac
     done

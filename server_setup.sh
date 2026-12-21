@@ -748,7 +748,8 @@ setup_locale() {
     esac
     # 当前会话立即生效（新登录由系统默认语言环境接管）
     export LANG=zh_CN.UTF-8
-    say "中文语言环境完成：系统默认 LANG=zh_CN.UTF-8，重新登录后中文文件名正常显示"
+    say "中文语言环境完成：系统默认 LANG=zh_CN.UTF-8"
+    mark_reboot "中文语言环境（重新登录即可，不必重启整机）"
 }
 
 # ---------- swap 虚拟内存：自检推荐 + 增删改查 ----------
@@ -926,6 +927,15 @@ MENU
     done
 }
 
+REBOOT_NEEDED=""
+mark_reboot() { REBOOT_NEEDED="$REBOOT_NEEDED
+  - $1"; }
+print_reboot_notice() {
+    if [ -n "$REBOOT_NEEDED" ]; then
+        warn "以下改动需要重启机器（或重新登录）才能完全生效，脚本不会自动重启：$REBOOT_NEEDED"
+    fi
+}
+
 # ---------- 菜单 ----------
 detect_os
 say "新机器初始化（系统: $OS_ID，目标用户: $TARGET_USER）"
@@ -955,4 +965,5 @@ MENU
         *) warn "无效选项" ;;
     esac
 done
+print_reboot_notice
 say "完成。"
