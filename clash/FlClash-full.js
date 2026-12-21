@@ -1306,6 +1306,15 @@ const main = (config) => {
     });
 
 
+  // 出口选项：地区组 + 回家节点。回家节点不进地区测速组（避免被自动
+  // 选中跑国外流量），但必须能被手动选作出口；只有一个回家节点时
+  // 它是唯一出口，绝不能只剩国内直连。
+  const exitOptions =
+    homeNode
+      ? availableRegions.concat([homeNode])
+      : availableRegions;
+
+
   // ================================================================
   // 26. Domestic Direct
   // ================================================================
@@ -1346,7 +1355,7 @@ const main = (config) => {
     "type": "select",
 
     "proxies":
-      availableRegions.concat([
+      exitOptions.concat([
         "国内直连"
       ])
 
@@ -1378,7 +1387,7 @@ const main = (config) => {
       "type": "select",
 
       "proxies":
-        availableRegions.concat([
+        exitOptions.concat([
           "国内直连"
         ])
 
