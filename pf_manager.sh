@@ -12,8 +12,10 @@
 #   开放端口、封/解封 IP 不会锁死自己，不走回滚确认，日常用不啰嗦。
 # - SSH 监听端口每次生成规则时强制并入放行（不带 overload），
 #   sshd 换端口也不会把自己关在门外；SSH 端口不能用本脚本关闭。
-# - overload 只进黑名单、不 flush 已有连接，同出口 NAT/CGNAT 后面的人
-#   不会因为一个人触发限速就被集体踢下线。
+# - 开放端口只限速不自动封 IP：超额新连接直接丢弃、稍后重试即通，
+#   绝不把来源 IP 写进黑名单。代理/网关类服务同出口 IP 连接突发
+#   （测速、重启重连）曾被 overload 误封整 IP 24 小时（2026-12-21
+#   实锤），故 overload 封禁整段移除；黑名单只装手动封禁。
 #
 # 状态文件 /etc/pf_ports.list，每行：协议 端口或端口段 [来源IP/CIDR]
 #   例：tcp 443
@@ -21,7 +23,7 @@
 #       tcp 8443 203.0.113.0/24
 # 黑名单文件 /etc/pf_blacklist.txt（anchor 内 table <blacklist> 的持久化副本）
 # 白名单文件 /etc/pf_whitelist.txt：表内 IP 的 SSH 流量在黑名单之前放行，
-# 同时写入 fail2ban ignoreip，手动封禁/overload/fail2ban 都不会误封。
+# 同时写入 fail2ban ignoreip，手动封禁/fail2ban 都不会误封。
 # fail2ban（菜单 13）：保护 SSH，封禁走 pf anchor f2b/*（与手动黑名单分开，
 # 互不打架）；阈值存 /etc/pf_fail2ban.conf，生成 jail.local。
 #
@@ -48,7 +50,9 @@ ROLLBACK_SECONDS=120
 ROLLBACK_PID_FILE="/var/run/pf_manager.rollback.pid"
 ROLLBACK_FLAG="/var/run/pf_manager.rollback.done"
 CRON_PATTERN='pf_manager-blacklist-sync'
-CRON_LINE="*/10 * * * * /sbin/pfctl -a $ANCHOR_NAME -t blacklist -T expire 86400 >/dev/null 2>&1; /sbin/pfctl -a $ANCHOR_NAME -t blacklist -T show > /etc/pf_blacklist.txt.tmp && mv /etc/pf_blacklist.txt.tmp /etc/pf_blacklist.txt # pf_manager-blacklist-sync"
+# cron 只做黑名单落盘同步，不再自动过期：黑名单已是手动专用，
+# 手动封禁不该 24 小时后被悄悄释放（释放走菜单 7/8）。
+CRON_LINE="*/10 * * * * /sbin/pfctl -a $ANCHOR_NAME -t blacklist -T show > /etc/pf_blacklist.txt.tmp && mv /etc/pf_blacklist.txt.tmp /etc/pf_blacklist.txt # pf_manager-blacklist-sync"
 RED="$(printf '\033[31m')"
 GREEN="$(printf '\033[32m')"
 RESET="$(printf '\033[0m')"
@@ -349,8 +353,9 @@ write_anchor_rules() {
         [ -n "${r_src:-}" ] && from="$r_src"
         case "$r_proto" in
             tcp)
-                # overload 只进黑名单、不 flush：已有连接（包括同出口他人的 SSH）不断
-                echo "pass in quick proto tcp from $from to any port $pf_port flags S/SA keep state (max-src-conn 80, max-src-conn-rate 30/10, overload <blacklist>)" >> "$ANCHOR_TMP" || return 1
+                # 只限速不封 IP：100/10 秒（网关 mux 常态 1 条连接，测速/重启
+                # 突发也就每秒数条，30/10 曾误伤）；超额新连接丢弃重试即通
+                echo "pass in quick proto tcp from $from to any port $pf_port flags S/SA keep state (max-src-conn 80, max-src-conn-rate 100/10)" >> "$ANCHOR_TMP" || return 1
                 ;;
             udp)
                 echo "pass in quick proto udp from $from to any port $pf_port keep state (max-src-states 80)" >> "$ANCHOR_TMP" || return 1
@@ -566,9 +571,9 @@ view_status() {
         echo "黑名单地址数：0"
     fi
     if cron_installed; then
-        echo "黑名单自动过期+落盘：已安装（每 10 分钟）"
+        echo "黑名单落盘同步：已安装（每 10 分钟）"
     else
-        echo "黑名单自动过期+落盘：未安装（菜单 10 安装）"
+        echo "黑名单落盘同步：未安装（菜单 10 安装）"
     fi
     if ifconfig pflog0 >/dev/null 2>&1; then
         echo "拦截日志 pflog0：已启用（tcpdump -i pflog0 查看）"
@@ -802,12 +807,12 @@ expire_blacklist() {
 
 toggle_cron() {
     if cron_installed; then
-        confirm "黑名单自动过期+落盘已安装，确认移除吗？" || { echo "已取消。"; return 0; }
+        confirm "黑名单落盘同步已安装，确认移除吗？" || { echo "已取消。"; return 0; }
         tmp="/tmp/pf-cron.$$"
         crontab -l 2>/dev/null | grep -v "$CRON_PATTERN" > "$tmp"
         if crontab "$tmp"; then
             rm -f "$tmp"
-            echo "已移除。注意：之后 overload 自动封的 IP 只在内核表里，重启会丢。"
+            echo "已移除。手动封/解封仍会即时落盘，cron 只是兜底同步。"
         else
             rm -f "$tmp"
             echo "移除 crontab 任务失败，请手动执行 crontab -e 检查。"
@@ -819,8 +824,7 @@ toggle_cron() {
         echo "$CRON_LINE" >> "$tmp"
         if crontab "$tmp"; then
             rm -f "$tmp"
-            echo "已安装：每 10 分钟释放 24 小时未活动的黑名单，并把黑名单落盘保存"
-            echo "（overload 自动封的 IP 也会随之持久化，重启不丢）。"
+            echo "已安装：每 10 分钟把黑名单落盘保存（手动封禁重启不丢，不自动过期）。"
             echo "复查命令：crontab -l | grep pf_manager"
         else
             rm -f "$tmp"
@@ -1055,7 +1059,7 @@ whitelist_add() {
     pfctl -a "$ANCHOR_NAME" -t blacklist -T delete "$ip" >/dev/null 2>&1 && sync_blacklist
     f2b_running && fail2ban-client set sshd unbanip "$ip" >/dev/null 2>&1
     whitelist_apply || return 1
-    echo "已加入白名单：$ip（SSH 不会被手动封禁/overload/fail2ban 误封）"
+    echo "已加入白名单：$ip（SSH 不会被手动封禁/fail2ban 误封）"
 }
 
 whitelist_remove() {
@@ -1353,9 +1357,9 @@ while :; do
     echo "8. 释放过期黑名单"
     echo "9. 重置（清空开放列表，仅保留 SSH）"
     if cron_installed; then
-        printf "10. 黑名单自动过期+落盘 %s[已安装，选此移除]%s\n" "$GREEN" "$RESET"
+        printf "10. 黑名单落盘同步 %s[已安装，选此移除]%s\n" "$GREEN" "$RESET"
     else
-        echo "10. 安装黑名单自动过期+落盘（每 10 分钟）"
+        echo "10. 安装黑名单落盘同步（每 10 分钟）"
     fi
     echo "11. 启用/查看拦截日志 pflog"
     echo "12. 查看当前生效规则"

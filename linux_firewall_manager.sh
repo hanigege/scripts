@@ -8,7 +8,10 @@
 # - SSH 监听端口每次生成规则时强制放行且不可关闭，换端口不锁死自己。
 # - 危险变更（首次接管、关端口、重置）带 120 秒自动回滚确认。
 # - 黑名单 set 带超时自动过期；白名单 SSH 优先放行 + fail2ban ignoreip
-#   同步，手动封禁/限速/fail2ban 都不误封自己。
+#   同步，手动封禁/fail2ban 都不误封自己。
+# - 开放端口与 SSH 只限速不自动封 IP：超额新连接丢弃、重试即通，
+#   绝不把来源写进黑名单（代理/网关同出口连接突发曾被同类机制
+#   误封整 IP，2026-12-21 FreeBSD 版实锤后两版同步移除）。
 # - fail2ban 菜单内一键安装/启用/停用/卸载，封禁走 nftables，
 #   与手动黑名单分开，名单一起看、分别解封。
 #
@@ -166,7 +169,7 @@ write_rules() {
     echo "        ip protocol icmp accept"
     echo "        ip6 nexthdr icmpv6 accept"
     for sp in $ssh_ports; do
-        echo "        tcp dport $sp ct state new limit rate over 30/minute burst 10 packets add @blacklist { ip saddr timeout 1h } drop comment \"ssh rate limit\""
+        echo "        tcp dport $sp ct state new limit rate over 30/minute burst 10 packets drop comment \"ssh rate limit\""
         echo "        tcp dport $sp accept comment \"ssh\""
     done
     while read -r r_proto r_spec r_src; do
@@ -182,7 +185,7 @@ write_rules() {
             case "$r_src" in *:*) src_rule="ip6 saddr $r_src " ;; *) src_rule="ip saddr $r_src " ;; esac
         fi
         if [ "$r_proto" = "tcp" ]; then
-            echo "        ${src_rule}tcp dport $dport ct state new limit rate over 30/minute burst 10 packets add @blacklist { ip saddr timeout 1h } drop"
+            echo "        ${src_rule}tcp dport $dport ct state new limit rate over 600/minute burst 100 packets drop"
             echo "        ${src_rule}tcp dport $dport accept"
         else
             echo "        ${src_rule}udp dport $dport accept"
