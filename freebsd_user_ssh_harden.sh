@@ -323,7 +323,7 @@ LUAEOF
 SWAP_FILE="/usr/swap0"
 
 swap_mem_mb() { echo $(( $(sysctl -n hw.physmem 2>/dev/null || echo 0) / 1048576 )); }
-swap_disk_avail_mb() { df -m / | awk 'NR==2{print $4}'; }
+swap_disk_avail_mb() { df -m /usr | awk 'NR==2{print $4}'; }
 swap_recommend_mb() {
     if [ "$1" -le 1024 ]; then echo 2048
     elif [ "$1" -le 2048 ]; then echo 2048
@@ -392,6 +392,11 @@ swap_create() {
 swap_add() {
     _mem="$(swap_mem_mb)"; _rec="$(swap_recommend_mb "$_mem")"
     _managed="$(swap_managed_mb)"
+    if grep -q "file=$SWAP_FILE" /etc/fstab 2>/dev/null; then
+        err "检测到 /etc/fstab 里已有旧式 swapfile 记录（md99 那种写法），与本脚本 rc.conf 法会双挂同一文件。"
+        err "先手动删掉 fstab 里那行 swap 记录（或保留旧法不用本菜单），再回来添加。未做修改。"
+        return 1
+    fi
     swap_status
     if [ "$_managed" -gt 0 ]; then
         say "已有本脚本管理的 swap（${_managed}MB），继续将按新大小重建（改大小）。"
