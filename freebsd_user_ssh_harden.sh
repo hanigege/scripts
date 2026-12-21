@@ -500,7 +500,12 @@ tune_pkg_autoclean() {
     $SUDO mkdir -p /usr/local/etc
     $SUDO touch /usr/local/etc/pkg.conf
     echo "AUTOCLEAN: true" | $SUDO tee -a /usr/local/etc/pkg.conf >/dev/null
-    say "已开 pkg AUTOCLEAN（装/升级后自动清理旧缓存包）。"
+    if pkg -vv 2>/dev/null | grep -q 'AUTOCLEAN.*true'; then
+        say "已开 pkg AUTOCLEAN（装/升级后自动清理旧缓存包）。"
+    else
+        warn "AUTOCLEAN 已写入 pkg.conf，但 pkg -vv 没读到，检查 pkg.conf 格式。"
+        return 1
+    fi
 }
 tune_tmpfs_pkg() {
     if mount | grep -q 'on /var/cache/pkg (tmpfs'; then
@@ -512,7 +517,10 @@ tune_tmpfs_pkg() {
         echo 'tmpfs /var/cache/pkg tmpfs rw,mode=1777,size=200M 0 0' | $SUDO tee -a /etc/fstab >/dev/null
     fi
     $SUDO mkdir -p /var/cache/pkg
-    $SUDO mount /var/cache/pkg || { err "tmpfs 挂载失败，fstab 已写入，重启后会再试"; return 1; }
+    if ! $SUDO mount /var/cache/pkg 2>/dev/null; then
+        $SUDO kldload tmpfs 2>/dev/null || true
+        $SUDO mount /var/cache/pkg || { err "tmpfs 挂载失败，fstab 已写入，重启后会再试"; return 1; }
+    fi
     say "已挂载 tmpfs 到 /var/cache/pkg（上限 200M，重启自动挂，内容重启消失对缓存无碍）。"
     df -h /var/cache/pkg | tail -1
 }
@@ -541,15 +549,30 @@ tune_dumpdev() {
         say "崩溃转储已关（dumpdev=NO）。"; return 0
     fi
     $SUDO sysrc dumpdev="NO" >/dev/null
-    say "已关崩溃转储（dumpdev=NO，重启生效，小磁盘不被 core dump 占满）。"
+    if [ "$(sysrc -n dumpdev 2>/dev/null)" = "NO" ]; then
+        say "已关崩溃转储（dumpdev=NO，重启生效，小磁盘不被 core dump 占满）。"
+    else
+        err "dumpdev 写入后回读不是 NO，检查 /etc/rc.conf。"
+        return 1
+    fi
 }
 tune_ntpd() {
     if [ "$(sysrc -n ntpd_enable 2>/dev/null)" = "YES" ]; then
         say "NTP 时间同步已开。"; return 0
     fi
+    if [ ! -x /usr/sbin/ntpd ]; then
+        err "系统里没有 ntpd（/usr/sbin/ntpd 不存在），这是系统自带组件，缺失说明安装不完整，请先补装系统组件。未做修改。"
+        return 1
+    fi
     $SUDO sysrc ntpd_enable="YES" >/dev/null
     $SUDO service ntpd start >/dev/null 2>&1 || $SUDO service ntpd restart >/dev/null 2>&1 || true
-    say "已开 NTP 时间同步（时间不准会影响证书、日志和封禁判断）。"
+    sleep 1
+    if service ntpd status >/dev/null 2>&1; then
+        say "已开 NTP 时间同步（时间不准会影响证书、日志和封禁判断）。"
+    else
+        warn "ntpd_enable 已写 YES，但 ntpd 没跑起来，看 /var/log/messages 排查；重启后会再试。"
+        return 1
+    fi
 }
 tune_timezone() {
     _cur="$(readlink /etc/localtime 2>/dev/null | sed 's|.*/zoneinfo/||')"
