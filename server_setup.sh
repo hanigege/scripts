@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # 新机器初始化：系统基础（上海时区+释放53端口）/ SSH 公钥+端口+加固 / tmux / Neovim / 中文语言环境
-# 交互菜单：一键全部，或分别安装。支持 Debian/Ubuntu、Alpine（RHEL 系尽力）。
+# 交互菜单：一键全部，或分别安装。支持 Debian/Ubuntu、Alpine（RHEL 系尽力），x86_64 与 arm64 均可
+# （Neovim/stylua 官方包按 uname -m 自动选架构；2026-12-22 在 ARM Debian 13 真机核查通过）。
 # 用法：bash server_setup.sh    （root 或普通用户均可：普通用户运行时特权步骤内部 sudo 提权，
 # SSH 公钥装到目标用户、加固为禁 root+仅该用户公钥登录；root 运行时公钥装 root）
 # Alpine 新机没有 bash/curl，先执行：apk add bash curl
