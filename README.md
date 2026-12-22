@@ -105,8 +105,10 @@ curl -fsSL https://raw.githubusercontent.com/hanigege/scripts/main/server_setup.
 
 使用方法：FlClash → 工具 → 进阶配置 → 脚本 → 添加 → 外部获取，导入下面任一链接，在订阅覆写里点选脚本，重启连接生效。
 
-- 简单版：`https://raw.githubusercontent.com/hanigege/scripts/main/clash/FlClash.js`
-- 完整版：`https://raw.githubusercontent.com/hanigege/scripts/main/clash/FlClash-full.js`
+- 简单版（回家专用）：`https://raw.githubusercontent.com/hanigege/scripts/main/clash/FlClash.js`
+  适合只有一个回家节点的用法：家里内网走回家节点，国内直连，其余流量送回家里由网关再分流。节点名不用改。
+- 完整版（通用分流）：`https://raw.githubusercontent.com/hanigege/scripts/main/clash/FlClash-full.js`
+  适合直接连服务端/机场节点、不需要回家的用法：地区分组自动测速选最快节点，AI、YouTube、Telegram 等业务可单独选出口，国内直连、国外走代理。也有回家节点时可作可选出口。
 
 ## English
 
